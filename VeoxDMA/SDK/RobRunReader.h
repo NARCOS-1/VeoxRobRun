@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include "RobRunSDK.h"
+#include "PlayerRoles.h"
 #include "Matrix4x4.h"
 #include "RobRunCamera.h"
 #include "Inventory.h"
@@ -44,7 +45,7 @@ struct EntityData {
     // "Civilian", "Hubber"). Stored as text because the game's role ids are
     // hashed enums, not small indices.
     std::string roleName;
-    bool isCivilianRole = false; // Explicit role identity, independent of the display label.
+    bool isCivilianRole = false; // Legacy civilian matching for the trigger filter.
     float criticalHealth = -1.f;
     std::wstring nickname;
     std::wstring clanTag;
@@ -152,6 +153,7 @@ struct Snapshot {
     // states, so the player/pose pass never waits for them.
     std::shared_ptr<const RobRunWorld::State> world;
     std::shared_ptr<const RobRunWorld::PlotState> plots;
+    std::shared_ptr<const RobRunWorld::PlotState> radarPlots;
     std::shared_ptr<const RobRunInventory::State> inventory;
     RobRunCamera::CameraState camera;
     InGameMapState inGameMap;
@@ -237,6 +239,8 @@ std::string GetLocationId();
 // Enables the one-off item-catalog class scan. Disabled by default because
 // the scan is intentionally bounded but not free.
 void SetReadCatalogEnabled(bool enabled);
+void SetKeyDoorVisibility(RobRunWorld::KeyDoorVisibility visibility);
+RobRunWorld::KeyDoorVisibility GetKeyDoorVisibility();
 void SetLootPreviewEnabled(bool enabled);
 std::shared_ptr<const LootPreview> GetLootPreview();
 void SetGrenadePredictionEnabled(bool enabled);

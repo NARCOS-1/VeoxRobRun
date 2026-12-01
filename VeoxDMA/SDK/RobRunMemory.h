@@ -77,14 +77,16 @@ bool LooksLikeDictionary(std::uintptr_t dictionary);
 
 // Dictionary<reference, reference>.
 bool ReadDictRef(std::uintptr_t dictionary, std::vector<RefDictEntry>& out,
-    bool requireStable = true);
+    bool requireStable = true, bool keepNullValues = false);
+bool ReadDictRefFresh(std::uintptr_t dictionary, std::vector<RefDictEntry>& out,
+    std::int32_t maxCount, bool keepNullValues = false);
 
 bool ReadList(std::uintptr_t list, std::vector<std::uintptr_t>& out,
     bool requireStable = true);
 
 // Use fresh reads and recheck the list version for transient UI collections.
 bool ReadListFresh(std::uintptr_t list, std::vector<std::uintptr_t>& out,
-    std::int32_t maxCount);
+    std::int32_t maxCount, std::uint32_t* version = nullptr);
 
 // Returns true when the object's runtime class name matches.
 bool IsClass(std::uintptr_t object, const char* name);

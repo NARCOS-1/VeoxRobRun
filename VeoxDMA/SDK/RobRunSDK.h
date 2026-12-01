@@ -84,7 +84,12 @@ inline constexpr std::uintptr_t offset         = 0x18; // int32
 namespace Il2CppType {
 inline constexpr std::uintptr_t code = 0x0A; // type-code byte
 inline constexpr std::uint8_t CodeBoolean        = 0x02;
+inline constexpr std::uint8_t CodeInt32          = 0x08;
+inline constexpr std::uint8_t CodeUInt32         = 0x09;
+inline constexpr std::uint8_t CodeInt64          = 0x0A;
+inline constexpr std::uint8_t CodeUInt64         = 0x0B;
 inline constexpr std::uint8_t CodeSingle         = 0x0C;
+inline constexpr std::uint8_t CodeValueType      = 0x11;
 inline constexpr std::uint8_t CodeClass          = 0x12;
 inline constexpr std::uint8_t CodeGenericInstance = 0x15;
 inline constexpr std::uint8_t CodeObject         = 0x1C;
@@ -136,7 +141,9 @@ inline constexpr std::int32_t entry_allocated_min = -1;
 // ------------------------------------------------------------------
 namespace Game {
 inline constexpr std::uintptr_t ActiveUpdaters = 0x20; // List<reference>
+inline constexpr std::uintptr_t BuiltInModel   = 0xD8;
 inline constexpr std::uintptr_t GameModel      = 0xE0; // TpmEkProbeRunner inserted at 0xD0
+inline constexpr std::uintptr_t PaymentsProcessor = 0xE8;
 }
 
 namespace GameModel {
@@ -166,6 +173,8 @@ inline constexpr std::uintptr_t MapDialogModel             = 0x1D8;
 inline constexpr std::uintptr_t MapConfigModel             = 0x1E8;
 inline constexpr std::uintptr_t ClanBattleTeamsCacheModel  = 0x400;
 inline constexpr std::uintptr_t PartyMemberAccessModel     = 0x448;
+inline constexpr std::uintptr_t SoundMarkersModel          = 0x5D0;
+inline constexpr std::uintptr_t ContentCache               = 0x5D8;
 }
 
 namespace PartyMemberAccessModel {
@@ -297,25 +306,33 @@ inline constexpr std::uintptr_t Animator                = 0x140;
 inline constexpr std::uintptr_t IsSprinting             = 0x148;
 inline constexpr std::uintptr_t Weapon                  = 0x150;
 inline constexpr std::uintptr_t WeaponReload            = 0x158;
-inline constexpr std::uintptr_t IsBackgroundReload      = 0x208;
-inline constexpr std::uintptr_t RobberInventoryCost     = 0x270;
-inline constexpr std::uintptr_t Knockout                = 0x2A0;
-inline constexpr std::uintptr_t ProlongedInteraction    = 0x348;
 inline constexpr std::uintptr_t Crouch                  = 0x160;
 inline constexpr std::uintptr_t ItemInHands             = 0x170;
 inline constexpr std::uintptr_t CharacterSpeed          = 0x180;
 inline constexpr std::uintptr_t HasArmor                = 0x1B8;
+inline constexpr std::uintptr_t WeaponClickTickIndex    = 0x1C8;
 inline constexpr std::uintptr_t InVehicle               = 0x1D0;
+inline constexpr std::uintptr_t InVehicleModel          = InVehicle;
 inline constexpr std::uintptr_t State                   = 0x1E8;
+inline constexpr std::uintptr_t StateModel              = State;
+inline constexpr std::uintptr_t BattleStanceModel       = 0x1F8;
+inline constexpr std::uintptr_t IsBackgroundReload      = 0x208;
 inline constexpr std::uintptr_t PlayerRole              = 0x210;
 inline constexpr std::uintptr_t ChangeRoleTickIndex     = 0x220;
-inline constexpr std::uintptr_t Pbm                     = 0x260; // PlayerBattleModel
+inline constexpr std::uintptr_t Pbm                     = 0x260;
+inline constexpr std::uintptr_t PlayerBattleModel       = Pbm;
 inline constexpr std::uintptr_t BecomeRobberModel       = 0x268;
+inline constexpr std::uintptr_t RobberInventoryCost     = 0x270;
+inline constexpr std::uintptr_t RobberInventoryCostModel = RobberInventoryCost;
 inline constexpr std::uintptr_t CenterPosition          = 0x298;
+inline constexpr std::uintptr_t Knockout                = 0x2A0;
 inline constexpr std::uintptr_t Revival                 = 0x2A8;
+inline constexpr std::uintptr_t RoleTimeModel            = 0x2B8;
 inline constexpr std::uintptr_t Knockdown               = 0x2D8;
 inline constexpr std::uintptr_t KnockdownLeaveState     = 0x2E0;
 inline constexpr std::uintptr_t CapsuleColliderParams   = 0x320;
+inline constexpr std::uintptr_t ProlongedInteraction    = 0x348;
+inline constexpr std::uintptr_t TimeFalling             = 0x350;
 }
 
 namespace CharacterTransformModel {
@@ -490,6 +507,11 @@ inline constexpr std::uintptr_t _mixingCameraBlendUpdater   = 0x100; // MixingCa
 inline constexpr std::uintptr_t _characterEntityViews       = 0x110; // Dictionary<int, view>
 }
 
+namespace BattleUpdater {
+inline constexpr std::uintptr_t _clanBattleLootObjectUpdater = 0x3F0;
+inline constexpr std::uintptr_t _isBattleInputDisabled       = 0x3F8;
+}
+
 namespace BattleScreenContent {
 inline constexpr std::uintptr_t RevealViewDescriptions      = 0x540; // InventoryRevealViewDescriptions
 }
@@ -616,6 +638,7 @@ inline constexpr std::uintptr_t AimBrain          = 0x48;  // BattleAimTargetUpd
 // ------------------------------------------------------------------
 namespace CharacterInventoryModel {
 inline constexpr std::uintptr_t CellsSize  = 0x10; // InventoryCellsSizeDescription*
+inline constexpr std::uintptr_t Slots      = 0x18; // IInventorySlotsModel*
 inline constexpr std::uintptr_t Backpack   = 0x20; // EquipSlotModel*
 inline constexpr std::uintptr_t BaseLines  = 0x28; // int32
 }
@@ -626,7 +649,7 @@ inline constexpr std::uintptr_t MaximumLines  = 0x24; // int32
 }
 
 namespace InventorySlotsModel {
-inline constexpr std::uintptr_t Models = 0x18; // Dictionary<desc, slot>
+inline constexpr std::uintptr_t Models = 0x10; // inherited _models, Dictionary<desc, slot>
 }
 
 namespace InventorySlotDescription {
@@ -692,6 +715,10 @@ inline constexpr std::uintptr_t InventoryLines = 0x58; // int32
 namespace InventoryItemDescriptions {
 inline constexpr std::uintptr_t StaticItemEnum = 0x00;
 inline constexpr std::uintptr_t StaticCash1    = 0xA0;
+// InventorySlot::get_Item indexes the live enum through GameModels' first
+// static field (References), then through the enum's backing List.
+inline constexpr std::uintptr_t ReferencesItemEnum = 0x658;
+inline constexpr std::uintptr_t EnumItemsList      = 0x10;
 }
 
 // Rarity names are declared, but numeric constants are not established.
@@ -1161,10 +1188,23 @@ inline constexpr std::uintptr_t ExchangeCoinsReward  = 0x34; // int32
 
 // RarityItem: 0 none, 1 Common, 2 Uncommon, 3 Rare, 4 Epic, 5 Legendary, 6 Exotic.
 namespace InventoryItemDescriptionModel {
+inline constexpr std::uintptr_t WeaponFunc            = 0x50;
+inline constexpr std::uintptr_t AmmoFunc              = 0x68;
 inline constexpr std::uintptr_t Rarity               = 0x30; // RarityItem (int enum)
 inline constexpr std::uintptr_t BasePriceFunc        = 0x78; // Func<int>
 inline constexpr std::uintptr_t SellPriceModifierFunc = 0x80; // Func<InventoryItemSellPriceModifier>
 inline constexpr std::uintptr_t SellPriceFunc        = 0x88; // Func<int> - the price the game pays
+inline constexpr std::uintptr_t Durability            = 0x90;
+inline constexpr std::uintptr_t HasDurability         = 0x94;
+}
+
+namespace AmmoDescription {
+inline constexpr std::uintptr_t BasePrice             = 0x20;
+inline constexpr std::uintptr_t SellPriceModifierFunc = 0x28;
+}
+
+namespace WeaponDescription {
+inline constexpr std::uintptr_t AmmoFunc              = 0x98;
 }
 
 namespace InventoryItemSellPriceModifierModel {
@@ -1425,7 +1465,8 @@ inline constexpr std::uintptr_t StateChangeCooldown = 0x58; // +0x10 TimestampDa
 }
 
 namespace LocationDoorModel {
-inline constexpr std::uintptr_t UnlockState     = 0x28; // ReferenceData -> +0x18 -> +0x10 Id ("locked"/"unlocked")
+inline constexpr std::uintptr_t UnlockState     = 0x28; // PrimitiveModel or direct ReferenceData
+inline constexpr std::uintptr_t UnlockStateValue = 0x10; // direct ReferenceData fallback
 inline constexpr std::uintptr_t Description     = 0x30; // LocationDoorDescription
 inline constexpr std::uintptr_t DescWorldPos    = 0x30; // Vector3
 inline constexpr std::uintptr_t InnerDoorModel  = 0x38;
@@ -1510,15 +1551,21 @@ namespace TypeInfo {
 inline constexpr std::uintptr_t UnityCamera                = 0x80F3C10;
 inline constexpr std::uintptr_t BattleModel                = 0x81C59A0;
 inline constexpr std::uintptr_t BattleEntitiesModel        = 0x81C2048;
-inline constexpr std::uintptr_t BattleEntitiesUpdater      = 0x81C2510;
+inline constexpr std::uintptr_t BattleEntitiesUpdater      = 0x827B650;
 inline constexpr std::uintptr_t BattleCharacterEntityModel = 0x81BB720;
 inline constexpr std::uintptr_t PlayerEntityModel          = 0x81F8398;
-inline constexpr std::uintptr_t BattleCameraModel          = 0x823C210;
+inline constexpr std::uintptr_t BattleCameraModel          = 0x8271BD0;
 inline constexpr std::uintptr_t ClientCharacterSlotsModel  = 0x816E270;
 inline constexpr std::uintptr_t GlobalModel                = 0x813B310;
-inline constexpr std::uintptr_t WorldEntitiesModel         = 0x82295C8;
-inline constexpr std::uintptr_t BattleCharacterModel       = 0x823FFD0;
-inline constexpr std::uintptr_t GameModels                 = 0x81B8870;
+inline constexpr std::uintptr_t WorldEntitiesModel         = 0x8262210;
+inline constexpr std::uintptr_t BattleCharacterModel       = 0x82758F8;
+inline constexpr std::uintptr_t GameModel                  = 0x81EF118;
+inline constexpr std::uintptr_t GameModels                 = 0x81EF2A8;
+inline constexpr std::uintptr_t EnvironmentPresetsDescription = 0x81B8758;
+inline constexpr std::uintptr_t EnvironmentPresets         = EnvironmentPresetsDescription;
+inline constexpr std::uintptr_t BattleDistancesConfigs    = 0x827AE40;
+inline constexpr std::uintptr_t InventorySlot              = 0x82AE360;
+inline constexpr std::uintptr_t CumulativeCargoDescriptions = 0x822A550;
 inline constexpr std::uintptr_t BlindedEffect              = 0x81DC358; // new offset set
 }
 

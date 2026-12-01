@@ -27,9 +27,10 @@ void Init(std::uintptr_t gameAssemblyBase);
 void ResetCaches();
 std::uintptr_t Base();
 
-// PE fingerprint and accessor-byte validation. Call once after attach and
-// again after a module remap.
-bool VerifyFingerprint();
+enum class BuildFingerprint { Match, Mismatch, Unavailable };
+
+// Compare the loaded GameAssembly PE fingerprint with the supported build.
+BuildFingerprint VerifyFingerprint(std::uintptr_t gameAssemblyBase);
 bool VerifyAccessors();
 
 // class = Q(Q(base + class_table_slot) + index*8)

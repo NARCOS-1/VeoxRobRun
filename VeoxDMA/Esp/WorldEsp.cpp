@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "WorldEsp.h"
+#include "HouseInfo.h"
 #include "ConfigInstance.h"
 #include "RobRunReader.h"
 #include "../SDK/GrenadePrediction.h"
@@ -8,6 +9,7 @@
 #include "Diag.h"
 #include "../SDK/RobRunMemory.h"
 #include "../ImGUI/imgui.h"
+#include "../Overlay/Overlay.h"
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -230,61 +232,45 @@ static ImU32 ColourFor(RobRunWorld::Kind kind)
 	return IM_COL32(255, 255, 255, 255);
 }
 
-static const char* WorkbenchName(RobRunWorld::WorkbenchKind kind)
-{
-	switch (kind) {
-	case RobRunWorld::WorkbenchKind::GrowthTable: return "Growth Table";
-	case RobRunWorld::WorkbenchKind::LabFreezer: return "Lab Freezer";
-	case RobRunWorld::WorkbenchKind::ChemicalReactor: return "Chemical Reactor";
-	}
-	return "Workbench";
-}
-
-static std::string WorkbenchCargoLabel(const RobRunWorld::WorkbenchCargo& item)
-{
-	const auto* def = ConfigInstance.LootFilter.FindItemForEntity(RobRunWorld::Kind::Cargo, item.id);
-	const bool known = def && (item.id == def->id || item.id == def->labelMatch);
-	std::string label = std::to_string(item.count) + "x " + (known ? def->displayName : item.id);
-	const bool numberedVariant = item.id.starts_with("bush_growing_") ||
-		item.id.starts_with("bush_mature_") || item.id.starts_with("soft_crystal_") ||
-		item.id.starts_with("hard_crystal_");
-	if (known && numberedVariant && item.id.back() >= '1' && item.id.back() <= '3') {
-		label += " (Variant ";
-		label += item.id.back();
-		label += ')';
-	}
-
-	static constexpr const char* rarityNames[] = {
-		"", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Exotic"
-	};
-	if (item.rarity > 0 && item.rarity < (int)std::size(rarityNames)) {
-		label += " [";
-		label += rarityNames[item.rarity];
-		label += ']';
-	}
-	return label;
-}
-
 static void DrawWorkbench(ImDrawList* dl, ImVec2& cursor, ImFont* font, float fs,
 	const RobRunWorld::WorkbenchInfo& workbench, bool showContents)
 {
 	Esp::DrawOutlinedText(dl, cursor, IM_COL32(175, 220, 255, 255), font, fs,
-		WorkbenchName(workbench.kind));
+		HouseInfo::WorkbenchName(workbench.kind));
 	cursor.y += fs + 2.f;
+	const auto progress = HouseInfo::WorkbenchProgress(workbench, GetTickCount64());
+	if (!progress.empty()) {
+		Esp::DrawOutlinedText(dl, cursor, IM_COL32(175, 220, 255, 255), font, fs, progress.c_str());
+		cursor.y += fs + 2.f;
+	}
 	if (!showContents) return;
 
 	const auto drawContent = [&](const char* text, ImU32 color) {
 		Esp::DrawOutlinedText(dl, ImVec2(cursor.x + 10.f, cursor.y), color, font, fs, text);
 		cursor.y += fs + 2.f;
 	};
-	for (const auto& item : workbench.cargo) {
-		const std::string label = WorkbenchCargoLabel(item);
+	const auto& filter = ConfigInstance.LootFilter;
+	if (!workbench.plants.empty()) {
+		const std::size_t shown = std::min<std::size_t>(workbench.plants.size(), 2);
+		for (std::size_t i = 0; i < shown; ++i)
+			drawContent(HouseInfo::PlantLine(workbench.plants[i], filter).c_str(), IM_COL32(235, 235, 235, 255));
+		if (workbench.plants.size() > shown)
+			drawContent(("+" + std::to_string(workbench.plants.size() - shown) + " more").c_str(), IM_COL32(190, 190, 190, 255));
+		if (!workbench.contentsAvailable)
+			drawContent("Some contents unavailable", IM_COL32(255, 200, 110, 255));
+		return;
+	}
+	const std::size_t shown = std::min<std::size_t>(workbench.cargo.size(), 2);
+	for (std::size_t i = 0; i < shown; ++i) {
+		const std::string label = HouseInfo::WorkbenchCargoLabel(workbench.cargo[i], ConfigInstance.LootFilter);
 		drawContent(label.c_str(), IM_COL32(235, 235, 235, 255));
 	}
+	if (workbench.cargo.size() > shown)
+		drawContent(("+" + std::to_string(workbench.cargo.size() - shown) + " more").c_str(), IM_COL32(190, 190, 190, 255));
 	if (!workbench.contentsAvailable)
 		drawContent(workbench.cargo.empty() ? "Contents unavailable" : "Some contents unavailable",
 			IM_COL32(255, 200, 110, 255));
-	else if (workbench.cargo.empty())
+	else if (workbench.cargo.empty() && !workbench.processingCount)
 		drawContent("Empty", IM_COL32(190, 190, 190, 255));
 }
 
@@ -293,6 +279,11 @@ static int CapWorldDistance(int range)
 	const int global = ConfigInstance.LootFilter.GlobalMaxDistance;
 	if (global <= 0) return range;
 	return range > 0 ? std::min(range, global) : global;
+}
+
+static bool OutsideWorldRange(float limit, bool haveOrigin, float distanceSq)
+{
+	return limit > 0.f && (!haveOrigin || distanceSq > limit * limit);
 }
 
 static Vector3 WorldRangeOrigin(const Vector3& player)
@@ -390,21 +381,64 @@ static std::unordered_set<int> DrawWorkbenchLabels(const RobRunWorld::PlotState&
 
 	const auto& config = ConfigInstance.World;
 	const float range = static_cast<float>(CapWorldDistance(config.HouseMaxDistance));
+	const auto now = GetTickCount64();
+	const float fs = static_cast<float>(config.FontSize);
+	const auto project = [&](const Vector3& position, Vector2& screen) {
+		return (range <= 0.f || Distance(position, localPosition) <= range) &&
+			RobRunReader::ProjectWorld(viewProjection, position, screenW, screenH, screen) &&
+			screen.x >= 0.f && screen.x < screenW && screen.y >= 0.f && screen.y < screenH;
+	};
 	for (const auto& plot : plots.plots) {
 		if (range > 0.f && Distance(plot.position, localPosition) > range) continue;
-		for (const auto& room : plot.outbuildings) {
+		const auto drawRoom = [&](const RobRunWorld::BuildingInfo& room) {
 			for (const auto& workbench : room.workbenches) {
-				if (!workbench.hasPosition || (range > 0.f && Distance(workbench.position, localPosition) > range) ||
+				if (!config.ShowWorkbenchLabels) break;
+				if (!workbench.hasPosition ||
 					(workbench.entityId >= 0 && drawn.contains(workbench.entityId))) continue;
 				Vector2 screen;
-				if (!RobRunReader::ProjectWorld(viewProjection, workbench.position, screenW, screenH, screen) ||
-					screen.x < 0.f || screen.x >= screenW || screen.y < 0.f || screen.y >= screenH) continue;
+				if (!project(workbench.position, screen)) continue;
 
 				ImVec2 cursor(screen.x + 6.f, screen.y);
-				DrawWorkbench(dl, cursor, font, static_cast<float>(config.FontSize), workbench, config.ShowWorkbenchContents);
+				DrawWorkbench(dl, cursor, font, fs, workbench, config.ShowWorkbenchContents);
 				if (workbench.entityId >= 0) drawn.insert(workbench.entityId);
 			}
-		}
+			for (const auto& slot : room.furniture) {
+				if (!config.ShowWorkbenchLabels && !slot.shelving) continue;
+				Vector2 screen;
+				if (!slot.occupied || !slot.hasPosition || !project(slot.position, screen)) continue;
+				std::string label = HouseInfo::FurnitureName(slot, ConfigInstance.LootFilter);
+				Esp::DrawOutlinedText(dl, ImVec2(screen.x + 6.f, screen.y),
+					IM_COL32(255, 213, 154, 255), font, fs, label.c_str());
+				if (slot.shelving && config.ShowShelfContents3D) {
+					float y = screen.y;
+					const auto draw = [&](const std::string& text) {
+						y += fs + 2.f;
+						Esp::DrawOutlinedText(dl, ImVec2(screen.x + 6.f, y),
+							IM_COL32(235, 235, 235, 255), font, fs, text.c_str());
+					};
+					const auto shown = std::min<std::size_t>(slot.cargo.size(), 2);
+					for (std::size_t i = 0; i < shown; ++i)
+						draw(HouseInfo::WorkbenchCargoLabel(slot.cargo[i], ConfigInstance.LootFilter));
+					if (slot.cargo.size() > shown) draw("+" + std::to_string(slot.cargo.size() - shown) + " more");
+					if (!slot.contentsAvailable) draw(slot.cargo.empty() ? "Contents unavailable" : "Some contents unavailable");
+					else if (slot.cargo.empty()) draw("Empty");
+				}
+			}
+			if (config.ShowWorkbenchLabels && room.moneyTable && room.moneyTable->hasPosition) {
+				const auto& table = *room.moneyTable;
+				Vector2 screen;
+				if (!project(table.position, screen)) return;
+				const auto label = std::string("Money Table  |  ") + HouseInfo::MoneyStatus(table, now);
+				const auto amounts = HouseInfo::MoneyAmounts(table);
+				Esp::DrawOutlinedText(dl, ImVec2(screen.x + 6.f, screen.y),
+					IM_COL32(255, 220, 110, 255), font, fs, label.c_str());
+				Esp::DrawOutlinedText(dl, ImVec2(screen.x + 6.f, screen.y + fs + 2.f),
+					IM_COL32(255, 220, 110, 255), font, fs, amounts.c_str());
+				if (table.entityId >= 0) drawn.insert(table.entityId);
+			}
+		};
+		drawRoom(plot.mainBuilding);
+		for (const auto& room : plot.outbuildings) drawRoom(room);
 	}
 	return drawn;
 }
@@ -412,6 +446,16 @@ static std::unordered_set<int> DrawWorkbenchLabels(const RobRunWorld::PlotState&
 void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 {
 	if (!ConfigInstance.World.Enabled)
+		return;
+
+	const auto& overlay = ConfigInstance.Overlay;
+	const bool drawAll = !overlay.BattleMode || overlay.BattleModeKeepWorldEsp;
+	const bool drawVehicles = drawAll || overlay.BattleModeKeepVehicles;
+	const bool drawBags = drawAll || overlay.BattleModeKeepDroppedBags;
+	auto keyDoorVisibility = RobRunReader::GetKeyDoorVisibility();
+	keyDoorVisibility.gold &= drawAll || overlay.BattleModeKeepGoldKeyDoors;
+	keyDoorVisibility.purple &= drawAll || overlay.BattleModeKeepPurpleKeyDoors;
+	if (!drawVehicles && !drawBags && !keyDoorVisibility.gold && !keyDoorVisibility.purple)
 		return;
 
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -434,15 +478,33 @@ void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 	ImDrawList* dl = ImGui::GetBackgroundDrawList();
 	ImFont* font = ImGui::GetFont();
 	std::unordered_set<int> detailedWorkbenches;
-	if (ConfigInstance.World.HouseEsp && ConfigInstance.World.ShowWorkbenchLabels && snapshot->plots) {
+	if (drawAll && ConfigInstance.World.HouseEsp && (ConfigInstance.World.ShowWorkbenchLabels ||
+		ConfigInstance.World.ShowShelfContents3D) && snapshot->plots) {
 		detailedWorkbenches = DrawWorkbenchLabels(*snapshot->plots, localPos,
 			viewProjection, screenW, screenH, dl, font);
 	}
 	if (!snapshot->world) return;
 
+	const auto nowMs = GetTickCount64();
+	const float keyDoorRange = static_cast<float>(CapWorldDistance(
+		ConfigInstance.LootFilter.Enabled ? 0 : ConfigInstance.World.MaxDistance));
+	for (const auto& door : snapshot->world->keyDoors) {
+		if (!door.present || !keyDoorVisibility.Shows(door.group))
+			continue;
+		if (OutsideWorldRange(keyDoorRange, haveLocalPosition, (door.position - localPos).LengthSqr()))
+			continue;
+		Vector2 screen;
+		if (!RobRunReader::ProjectWorld(viewProjection, door.position, screenW, screenH, screen) ||
+			screen.x < 0.f || screen.x > screenW || screen.y < 0.f || screen.y > screenH)
+			continue;
+		const auto status = snapshot->world->KeyDoorStatusAt(door, nowMs);
+		const auto label = Esp::KeyDoorMarkerLabel(door, status);
+		Esp::DrawKeyDoorMarker(dl, ImVec2(screen.x, screen.y), font, 13.f, label, status);
+	}
+
 	// What the snapshot actually contains, once every few seconds. This is how we
 	// tell "cargo is filtered out" from "cargo never reached the entity list".
-	if (kProbes) {
+	if (drawAll && kProbes) {
 		static ULONGLONG s_lastProbe = 0;
 		const ULONGLONG now = GetTickCount64();
 		if (now - s_lastProbe > 5000) {
@@ -473,7 +535,7 @@ void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 		}
 	}
 
-	if (kProbes) {
+	if (drawAll && kProbes) {
 		static std::uint64_t lastCensus = 0;
 		const std::uint64_t nowCensus = GetTickCount64();
 		if (nowCensus - lastCensus > 3000) {
@@ -500,6 +562,9 @@ void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 		}
 	}
 
+	if (!drawVehicles && !drawBags)
+		return;
+
 	// Find the vehicle currently occupied by the local player so we don't draw a
 	// 3D car icon/price directly on top of our own vehicle while driving.
 	int localVehicleId = -1;
@@ -513,17 +578,21 @@ void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 
 	for (const auto& entity : snapshot->world->entities)
 	{
-		if (entity.kind == RobRunWorld::Kind::DrugWorkbench && detailedWorkbenches.contains(entity.id))
+		const bool isVehicleEntity = entity.kind == RobRunWorld::Kind::Car ||
+			entity.kind == RobRunWorld::Kind::Helicopter ||
+			entity.kind == RobRunWorld::Kind::Vehicle;
+		if (!drawAll && !(isVehicleEntity && drawVehicles) &&
+			!(entity.kind == RobRunWorld::Kind::DroppedBag && drawBags))
+			continue;
+
+		if ((entity.kind == RobRunWorld::Kind::DrugWorkbench || entity.kind == RobRunWorld::Kind::MoneyWorkbench) &&
+			detailedWorkbenches.contains(entity.id))
 			continue;
 
 		const auto& lf = ConfigInstance.LootFilter;
 		const LootFilter::ItemDef* itemDef = nullptr;
 		const ItemSettings* itemCfg = nullptr;
 
-		const bool isVehicleEntity =
-			entity.kind == RobRunWorld::Kind::Car ||
-			entity.kind == RobRunWorld::Kind::Helicopter ||
-			entity.kind == RobRunWorld::Kind::Vehicle;
 		if (isVehicleEntity && (!ConfigInstance.World.Vehicles ||
 			(localVehicleId > 0 && entity.id == localVehicleId)))
 			continue;
@@ -586,9 +655,7 @@ void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 			continue;
 
 		// Keep items with an explicit limit hidden until an origin is available.
-		const float maxDistF = static_cast<float>(maxDist);
-		const bool outsideRange = maxDist > 0 &&
-			(!haveLocalPosition || distSq > maxDistF * maxDistF);
+		const bool outsideRange = OutsideWorldRange(static_cast<float>(maxDist), haveLocalPosition, distSq);
 		if (kProbes && (entity.label == "perfume_3" || (itemDef && std::strcmp(itemDef->id, "perfume_3") == 0))) {
 			static std::unordered_set<std::string> logged;
 			const std::string key = std::to_string(entity.id) + ":" + std::to_string(maxDist) +
@@ -825,19 +892,80 @@ void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 static void DrawBuildingLine(ImDrawList* dl, ImVec2& cursor, float indent,
 	const RobRunWorld::BuildingInfo& b, ImFont* font, float fs)
 {
-	if (b.name.empty()) return;
-	std::string line = b.name;
-	if (b.hasDefense) {
-		line += b.isFusesEmpty ? "  [no fuses]" : "  [armed]";
-		if (b.isRaided) line += "  RAIDED";
-	}
-	if (b.doorCount > 0)
-		line += "  doors:" + std::to_string(b.doorsOpen) + "/" + std::to_string(b.doorCount);
+	const std::string line = HouseInfo::BuildingLine(b);
+	if (line.empty()) return;
 
 	const ImU32 col = b.isRaided ? IM_COL32(255, 80, 80, 255) :
 		(b.isFusesEmpty ? IM_COL32(255, 200, 60, 255) : IM_COL32(200, 255, 200, 255));
 	Esp::DrawOutlinedText(dl, ImVec2(cursor.x + indent, cursor.y), col, font, fs, line.c_str());
 	cursor.y += fs + 2.f;
+}
+
+void DrawHouseDetailsContent(const RobRunWorld::PlotInfo& plot,
+	const RobRunReader::Snapshot& snapshot, int distance, bool showShelfContents3D)
+{
+	const auto now = GetTickCount64();
+	const auto& filter = ConfigInstance.LootFilter;
+	const bool showContents = ConfigInstance.World.ShowWorkbenchContents;
+	const auto line = [](const std::string& text) { ImGui::TextWrapped("%s", text.c_str()); };
+	const auto cargo = [&](const std::vector<RobRunWorld::WorkbenchCargo>& entries, bool complete) {
+		ImGui::Indent();
+		for (const auto& item : entries) line(HouseInfo::WorkbenchCargoLabel(item, filter));
+		if (!complete) line(entries.empty() ? "Contents unavailable" : "Some contents unavailable");
+		else if (entries.empty()) line("Empty");
+		ImGui::Unindent();
+	};
+
+	line("Slot " + std::to_string(plot.slotIndex) + " | " + HouseInfo::OwnerLabel(plot, snapshot.entities) +
+		" [" + std::to_string(distance) + "m]");
+	if (plot.lastSeen) line(HouseInfo::LastSeenLabel(plot, now));
+	const auto defense = HouseInfo::SummarizeDefense(plot);
+	line(std::string(defense.raided ? "Raided" : "Not raided") + "  /  " +
+		(!defense.available ? "Fuse state unavailable" : defense.noFuses ? "No fuses" : "Fuses armed") + "  /  Doors " +
+		std::to_string(defense.doorsOpen) + "/" + std::to_string(defense.doorCount) + " open");
+	if (defense.raidLocked) line("Raid locked");
+	const auto building = [&](const RobRunWorld::BuildingInfo& room) {
+		if (room.name.empty()) return;
+		ImGui::Separator();
+		line(HouseInfo::BuildingLine(room));
+		ImGui::Indent();
+		if (room.moneyTable) {
+			const auto& table = *room.moneyTable;
+			line("Money Table  |  " + HouseInfo::MoneyStatus(table,
+				plot.lastSeen && table.timerObservedAtMs ? table.timerObservedAtMs : now));
+			line(HouseInfo::MoneyAmounts(table));
+			line(HouseInfo::CounterSummary(table));
+		}
+		for (const auto& bench : room.workbenches) {
+			line(HouseInfo::WorkbenchName(bench.kind));
+			const auto progress = HouseInfo::WorkbenchProgress(bench,
+				plot.lastSeen && bench.timerObservedAtMs ? bench.timerObservedAtMs : now);
+			if (!progress.empty()) line(progress);
+			if (bench.processingCount > 0) line(std::to_string(bench.processingCount) + " in progress");
+			if (bench.outputsLeft > 0) line(std::to_string(bench.outputsLeft) + " outputs remaining");
+			if (showContents)
+				for (const auto& plant : bench.plants) line(HouseInfo::PlantLine(plant, filter));
+			if (showContents && (!bench.cargo.empty() || !bench.contentsAvailable || !bench.processingCount))
+				cargo(bench.cargo, bench.contentsAvailable);
+		}
+		if (room.workbenchesUnavailable) line("Some workbench details unavailable");
+		if (!room.furniture.empty()) {
+			const std::string summary = HouseInfo::FurnitureSummary(room, filter);
+			if (!summary.empty()) line(summary);
+			for (const auto& slot : room.furniture) {
+				line(HouseInfo::FurnitureLine(slot, filter));
+				if (slot.shelving && slot.occupied && (showContents || showShelfContents3D))
+					cargo(slot.cargo, slot.contentsAvailable);
+			}
+		}
+		if (room.furnitureUnavailable) line("Some furniture slots unavailable");
+		ImGui::Unindent();
+	};
+	building(plot.mainBuilding);
+	building(plot.compoundWall);
+	for (const auto& room : plot.outbuildings) building(room);
+	if (!plot.workbenchesScanned) line("House details loading");
+	else if (plot.workbenchesUnavailable) line("Some room details unavailable");
 }
 
 void DrawHouseInfo(const RobRunReader::Snapshot* snapshot)
@@ -901,24 +1029,23 @@ void DrawHouseInfo(const RobRunReader::Snapshot* snapshot)
 	const float threshold = display.x * 0.15f;
 	if (bestDist2 > threshold * threshold) return;
 
-	// Resolve owner name from player list
-	std::string ownerLabel;
-	if (!best->ownerName.empty() && best->ownerName[0] >= '0' && best->ownerName[0] <= '9') {
-		const std::uint64_t pubId = std::stoull(best->ownerName);
-		for (const auto& e : snapshot->entities) {
-			if (e.publicId == pubId && !e.nickname.empty()) {
-				ownerLabel = RobRunMemory::WideToUtf8(e.nickname);
-				break;
-			}
-		}
-	} else if (!best->ownerName.empty()) {
-		ownerLabel = best->ownerName;
+	if (Overlay::MenuOpen()) {
+		const float width = std::min(420.f, display.x * 0.42f);
+		const float height = std::min(500.f, display.y * 0.62f);
+		ImGui::SetNextWindowPos(ImVec2(std::clamp(bestScreen.x + 20.f, 0.f, display.x - width),
+			std::clamp(bestScreen.y - 20.f, 0.f, display.y - height)), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_FirstUseEver);
+		if (ImGui::Begin("House Info##world", nullptr, ImGuiWindowFlags_NoSavedSettings))
+			DrawHouseDetailsContent(*best, *snapshot, bestMetres, cfg.ShowShelfContents3D);
+		ImGui::End();
+		return;
 	}
-	if (ownerLabel.empty()) ownerLabel = "No owner";
+
+	const std::string ownerLabel = HouseInfo::OwnerLabel(*best, snapshot->entities);
 
 	// --- Draw the panel ---
-	const float panelX = bestScreen.x + 20.f;
-	float panelY = bestScreen.y - 20.f;
+	const float panelX = std::clamp(bestScreen.x + 20.f, 0.f, std::max(0.f, display.x - 320.f));
+	float panelY = std::clamp(bestScreen.y - 20.f, 0.f, std::max(0.f, display.y - 18.f * (fs + 2.f)));
 	const float lineH = fs + 2.f;
 	const float indent = 10.f;
 	ImVec2 cursor(panelX, panelY);
@@ -934,40 +1061,27 @@ void DrawHouseInfo(const RobRunReader::Snapshot* snapshot)
 
 	// DEFENCE
 	{
-		bool anyRaided = false;
-		bool allEmpty = true;
-		int totalDoors = 0, totalOpen = 0;
-
-		auto accum = [&](const RobRunWorld::BuildingInfo& b) {
-			if (b.hasDefense) {
-				if (b.isRaided) anyRaided = true;
-				if (!b.isFusesEmpty) allEmpty = false;
-			}
-			totalDoors += b.doorCount;
-			totalOpen += b.doorsOpen;
-		};
-		accum(best->mainBuilding);
-		accum(best->compoundWall);
-		for (const auto& ob : best->outbuildings) accum(ob);
+		const auto defense = HouseInfo::SummarizeDefense(*best);
 
 		Esp::DrawOutlinedText(dl, cursor, IM_COL32(255, 160, 60, 255), font, fs, "DEFENCE");
 		cursor.y += lineH;
 
-		std::string raidStatus = anyRaided ? "Raided" : "Not raided";
-		std::string fuseStatus = allEmpty ? "No fuses" : "Fuses armed";
-		std::string doorStatus = "Doors: " + std::to_string(totalOpen) + "/" + std::to_string(totalDoors) + " open";
+		std::string raidStatus = defense.raided ? "Raided" : "Not raided";
+		std::string fuseStatus = !defense.available ? "Fuse state unavailable" :
+			defense.noFuses ? "No fuses" : "Fuses armed";
+		std::string doorStatus = "Doors: " + std::to_string(defense.doorsOpen) + "/" + std::to_string(defense.doorCount) + " open";
 
 		Esp::DrawOutlinedText(dl, ImVec2(cursor.x + indent, cursor.y),
-			anyRaided ? IM_COL32(255, 80, 80, 255) : IM_COL32(200, 255, 200, 255),
+			defense.raided ? IM_COL32(255, 80, 80, 255) : IM_COL32(200, 255, 200, 255),
 			font, fs, raidStatus.c_str());
 		cursor.y += lineH;
 
 		Esp::DrawOutlinedText(dl, ImVec2(cursor.x + indent, cursor.y),
-			allEmpty ? IM_COL32(255, 200, 60, 255) : IM_COL32(200, 255, 200, 255),
+			defense.noFuses ? IM_COL32(255, 200, 60, 255) : IM_COL32(200, 255, 200, 255),
 			font, fs, fuseStatus.c_str());
 		cursor.y += lineH;
 
-		if (best->mainBuilding.hasDefense && best->mainBuilding.raidLockTs > 0) {
+		if (defense.raidLocked) {
 			Esp::DrawOutlinedText(dl, ImVec2(cursor.x + indent, cursor.y),
 				IM_COL32(255, 120, 120, 255), font, fs, "Raid locked");
 			cursor.y += lineH;
@@ -983,25 +1097,29 @@ void DrawHouseInfo(const RobRunReader::Snapshot* snapshot)
 		Esp::DrawOutlinedText(dl, cursor, IM_COL32(100, 200, 255, 255), font, fs, "BUILDINGS");
 		cursor.y += lineH;
 
-		DrawBuildingLine(dl, cursor, indent, best->mainBuilding, font, fs);
+		const auto drawRoom = [&](const RobRunWorld::BuildingInfo& room) {
+			if (room.name.empty() || cursor.y + 3.f * lineH > display.y) return;
+			DrawBuildingLine(dl, cursor, indent, room, font, fs);
+			const auto drawDetail = [&](const std::string& detail) {
+				if (detail.empty() || cursor.y + lineH > display.y) return;
+				Esp::DrawOutlinedText(dl, ImVec2(cursor.x + indent * 2.f, cursor.y),
+					IM_COL32(235, 235, 235, 255), font, fs, detail.c_str());
+				cursor.y += lineH;
+			};
+			if (room.moneyTable)
+				drawDetail("Money Table  |  " + HouseInfo::MoneyStatus(*room.moneyTable, GetTickCount64()));
+			drawDetail(HouseInfo::FurnitureSummary(room, ConfigInstance.LootFilter));
+			if (room.furnitureUnavailable) drawDetail("Some furniture slots unavailable");
+			for (const auto& bench : room.workbenches) {
+				const auto progress = HouseInfo::WorkbenchProgress(bench, GetTickCount64());
+				drawDetail(std::string(HouseInfo::WorkbenchName(bench.kind)) +
+					(progress.empty() ? "" : "  |  " + progress));
+			}
+		};
+		drawRoom(best->mainBuilding);
 		if (!best->compoundWall.name.empty())
 			DrawBuildingLine(dl, cursor, indent, best->compoundWall, font, fs);
-		for (const auto& ob : best->outbuildings) {
-			DrawBuildingLine(dl, cursor, indent, ob, font, fs);
-			ImVec2 workbenchCursor(cursor.x + indent * 2.f, cursor.y);
-			for (const auto& workbench : ob.workbenches)
-				DrawWorkbench(dl, workbenchCursor, font, fs, workbench, cfg.ShowWorkbenchContents);
-			if (cfg.ShowWorkbenchContents && ob.workbenchesUnavailable) {
-				const char* status = ob.workbenches.empty() ? "Contents unavailable" : "Some contents unavailable";
-				Esp::DrawOutlinedText(dl, workbenchCursor, IM_COL32(255, 200, 110, 255), font, fs, status);
-				workbenchCursor.y += lineH;
-			} else if (cfg.ShowWorkbenchContents && ob.isWorkbenchRoom && ob.workbenches.empty()) {
-				Esp::DrawOutlinedText(dl, workbenchCursor, IM_COL32(190, 190, 190, 255), font, fs,
-					"No workbenches found");
-				workbenchCursor.y += lineH;
-			}
-			cursor.y = workbenchCursor.y;
-		}
+		for (const auto& room : best->outbuildings) drawRoom(room);
 		cursor.y += 2.f;
 	}
 }

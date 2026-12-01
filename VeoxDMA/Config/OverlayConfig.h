@@ -63,11 +63,19 @@ public:
 	bool BackdropCustomRes = false;
 	int BackdropWidth = 1920;
 	int BackdropHeight = 1080;
-	// When enabled, only player ESP is drawn (world ESP, radar and the money
-	// HUD are suppressed). Driven by the Battle Mode binding (Hold or Toggle).
+	// Battle Mode suppresses selected overlays unless an exception is enabled.
 	bool BattleMode = false;
 	int BattleModeBinding = VK_RBUTTON;
 	int BattleModeBehavior = 0;      // 0 = Hold, 1 = Toggle
+	bool BattleModeKeepWorldEsp = false;
+	bool BattleModeKeepHouseInfo = false;
+	bool BattleModeKeepMinimap = false;
+	bool BattleModeKeepFullMap = false;
+	bool BattleModeKeepMoneyHud = false;
+	bool BattleModeKeepVehicles = false;
+	bool BattleModeKeepDroppedBags = false;
+	bool BattleModeKeepGoldKeyDoors = false;
+	bool BattleModeKeepPurpleKeyDoors = false;
 	int MenuBinding = VK_INSERT;
 	int TransparencyBinding = VK_F10;
 	int ExitBinding = VK_END;
@@ -82,11 +90,13 @@ public:
 	D2D1::ColorF BackgroundColour = Colour(0, 0, 0);
 	D2D1::ColorF AccentColour = Colour(139, 92, 246);
 
-	// Saved screen placements. The menu and radar remember size as well as
-	// position; the looking-alert window auto-sizes to its text.
+	// Saved screen placements. The menu and radar also remember their size.
 	WindowPlacement MenuWindow;
 	WindowPlacement RadarWindow;
 	WindowPlacement AlertWindow;
+	WindowPlacement StatusPanelWindow;
+	WindowPlacement FullMapRoleCounterWindow;
+	WindowPlacement MinimapRoleCounterWindow;
 
 	void ToJsonColour(json* j, const std::string& name, D2D1::ColorF* colour)
 	{
@@ -125,6 +135,15 @@ public:
 		j[ConfigName][LIT("BattleMode")] = BattleMode;
 		j[ConfigName][LIT("BattleModeBinding")] = BattleModeBinding;
 		j[ConfigName][LIT("BattleModeBehavior")] = BattleModeBehavior;
+		j[ConfigName][LIT("BattleModeKeepWorldEsp")] = BattleModeKeepWorldEsp;
+		j[ConfigName][LIT("BattleModeKeepHouseInfo")] = BattleModeKeepHouseInfo;
+		j[ConfigName][LIT("BattleModeKeepMinimap")] = BattleModeKeepMinimap;
+		j[ConfigName][LIT("BattleModeKeepFullMap")] = BattleModeKeepFullMap;
+		j[ConfigName][LIT("BattleModeKeepMoneyHud")] = BattleModeKeepMoneyHud;
+		j[ConfigName][LIT("BattleModeKeepVehicles")] = BattleModeKeepVehicles;
+		j[ConfigName][LIT("BattleModeKeepDroppedBags")] = BattleModeKeepDroppedBags;
+		j[ConfigName][LIT("BattleModeKeepGoldKeyDoors")] = BattleModeKeepGoldKeyDoors;
+		j[ConfigName][LIT("BattleModeKeepPurpleKeyDoors")] = BattleModeKeepPurpleKeyDoors;
 		j[ConfigName][LIT("MenuBinding")] = MenuBinding;
 		j[ConfigName][LIT("TransparencyBinding")] = TransparencyBinding;
 		j[ConfigName][LIT("ExitBinding")] = ExitBinding;
@@ -140,15 +159,29 @@ public:
 		j[ConfigName][LIT("MenuWindow")] = MenuWindow.ToJson();
 		j[ConfigName][LIT("RadarWindow")] = RadarWindow.ToJson();
 		j[ConfigName][LIT("AlertWindow")] = AlertWindow.ToJson();
+		j[ConfigName][LIT("StatusPanelWindow")] = StatusPanelWindow.ToJson();
+		j[ConfigName][LIT("FullMapRoleCounterWindow")] = FullMapRoleCounterWindow.ToJson();
+		j[ConfigName][LIT("MinimapRoleCounterWindow")] = MinimapRoleCounterWindow.ToJson();
 		ToJsonColour(&j, LIT("BackgroundColour"), &BackgroundColour);
 		ToJsonColour(&j, LIT("AccentColour"), &AccentColour);
 		return j;
 	}
 	void FromJson(const json& j)
 	{
-		if (!j.contains(ConfigName))
+		const auto settings = j.find(ConfigName);
+		const json defaults = json::object();
+		const auto& s = settings == j.end() ? defaults : *settings;
+		BattleModeKeepWorldEsp = s.value(LIT("BattleModeKeepWorldEsp"), false);
+		BattleModeKeepHouseInfo = s.value(LIT("BattleModeKeepHouseInfo"), false);
+		BattleModeKeepMinimap = s.value(LIT("BattleModeKeepMinimap"), false);
+		BattleModeKeepFullMap = s.value(LIT("BattleModeKeepFullMap"), false);
+		BattleModeKeepMoneyHud = s.value(LIT("BattleModeKeepMoneyHud"), false);
+		BattleModeKeepVehicles = s.value(LIT("BattleModeKeepVehicles"), false);
+		BattleModeKeepDroppedBags = s.value(LIT("BattleModeKeepDroppedBags"), false);
+		BattleModeKeepGoldKeyDoors = s.value(LIT("BattleModeKeepGoldKeyDoors"), false);
+		BattleModeKeepPurpleKeyDoors = s.value(LIT("BattleModeKeepPurpleKeyDoors"), false);
+		if (settings == j.end())
 			return;
-		auto& s = j[ConfigName];
 		MonitorIndex = s.value(LIT("MonitorIndex"), MonitorIndex);
 		FPSEnabled = s.value(LIT("FPSEnabled"), FPSEnabled);
 		StatusPanel = s.value(LIT("StatusPanel"), StatusPanel);
@@ -185,6 +218,15 @@ public:
 			RadarWindow.FromJson(s[LIT("RadarWindow")]);
 		if (s.contains(LIT("AlertWindow")))
 			AlertWindow.FromJson(s[LIT("AlertWindow")]);
+		StatusPanelWindow = {};
+		FullMapRoleCounterWindow = {};
+		MinimapRoleCounterWindow = {};
+		if (s.contains(LIT("StatusPanelWindow")))
+			StatusPanelWindow.FromJson(s[LIT("StatusPanelWindow")]);
+		if (s.contains(LIT("FullMapRoleCounterWindow")))
+			FullMapRoleCounterWindow.FromJson(s[LIT("FullMapRoleCounterWindow")]);
+		if (s.contains(LIT("MinimapRoleCounterWindow")))
+			MinimapRoleCounterWindow.FromJson(s[LIT("MinimapRoleCounterWindow")]);
 		FromJsonColour(j, LIT("BackgroundColour"), &BackgroundColour);
 		FromJsonColour(j, LIT("AccentColour"), &AccentColour);
 	}

@@ -67,17 +67,46 @@ int g_lastTarget = -1;
 bool g_lastTargetInVehicle = false;
 std::uint64_t g_vehicleExitLockUntilMs = 0;
 std::uint64_t g_lastTargetSwitchMs = 0;
+int g_lostTarget = -1;
+std::uint64_t g_targetLostMs = 0;
 bool g_wasAiming = false;
 bool g_headOverrideActive = false;
 DebugInfo g_debug{};
 std::atomic<int> g_activeFov{ 40 };
 std::atomic<int> g_fovTarget{ -1 };
 
-void ClearTargetLock()
+void DropTargetLock()
 {
     g_lastTarget = -1;
     g_lastTargetInVehicle = false;
     g_vehicleExitLockUntilMs = 0;
+}
+
+void ClearTargetLock()
+{
+    DropTargetLock();
+    g_lastTargetSwitchMs = 0;
+    g_lostTarget = -1;
+    g_targetLostMs = 0;
+}
+
+void MarkTargetLost(std::uint64_t nowMs)
+{
+    if (g_lastTarget < 0) return;
+    g_lostTarget = g_lastTarget;
+    g_targetLostMs = nowMs;
+    DropTargetLock();
+}
+
+bool WaitingForVehicleExit(bool enabled, bool sawTrackedTarget, bool trackedEligible, std::uint64_t nowMs)
+{
+    if (!enabled) return false;
+    // Leaving a vehicle can briefly remove the tracked entity from the snapshot.
+    if (!sawTrackedTarget && g_lastTargetInVehicle) {
+        g_vehicleExitLockUntilMs = nowMs + kVehicleExitLockMs;
+        g_lastTargetInVehicle = false;
+    }
+    return !trackedEligible && nowMs < g_vehicleExitLockUntilMs;
 }
 
 struct NearestBoneState {
@@ -603,17 +632,18 @@ bool Finite(const Vector3& v)
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
-// Role labels come from the reader's reflection pass. Mirror the ESP's id
-// fallbacks so the aim filter and the overlay never disagree about a target.
 // The teammate filter is party based: the reader resolves the local party's
 // member ids and marks each entity, so same-role strangers stay targetable.
-const char* RoleSkipReason(const RobRunReader::EntityData& ent, const AimConfig& cfg, bool localIsPolice = false)
+const char* RoleSkipReason(const RobRunReader::EntityData& ent, const AimConfig& cfg,
+    bool localIsPolice = false, bool trigger = false)
 {
-    const std::string role = RobRunReader::RoleLabel(ent.role, ent.roleName);
-    if (cfg.ExpIgnorePolice && role == "Police Officer") return "role:police";
-    if (cfg.ExpIgnoreCriminal && role == "Criminal") return "role:criminal";
-    if ((cfg.ExpIgnoreCivilian || localIsPolice) && ent.role != 6 &&
-        (ent.isCivilianRole || role == "Civilian")) return "role:civilian";
+    using RobRunReader::PlayerRole;
+    const auto role = RobRunReader::RoleIdentity(ent.role, ent.roleName);
+    if (cfg.ExpIgnorePolice && role == PlayerRole::Cop) return "role:police";
+    if (cfg.ExpIgnoreCriminal && role == PlayerRole::Robber) return "role:criminal";
+    if ((cfg.ExpIgnoreCivilian || localIsPolice) &&
+        (trigger ? (role != PlayerRole::Hubber && ent.isCivilianRole) : role == PlayerRole::Citizen))
+        return "role:civilian";
     if (cfg.ExpIgnoreTeammates && ent.isPartyMember) return "team:party";
     if (cfg.ExpIgnoreTeammates && ent.isClanMate) return "team:clan";
     if (cfg.ExpIgnoreTeammates && ent.isPoliceMate) return "team:police";
@@ -624,7 +654,7 @@ const char* RoleSkipReason(const RobRunReader::EntityData& ent, const AimConfig&
 
 bool ShouldSkipByRole(const RobRunReader::EntityData& ent, const AimConfig& cfg)
 {
-    return RoleSkipReason(ent, cfg) != nullptr;
+    return RoleSkipReason(ent, cfg, false, true) != nullptr;
 }
 
 const char* AimTargetSkipReason(const RobRunReader::EntityData& ent, const AimConfig& cfg,
@@ -2346,11 +2376,10 @@ void Tick()
     if (headOverride != hadHeadOverride) resetSmoothing();
     g_headOverrideActive = headOverride;
 
-    if (!snapshot || snapshot->entities.empty()) {
-        dbg.reason = "no entities";
+    if (!snapshot) {
+        dbg.reason = "no snapshot";
         clearLastRejected();
         stopAiming();
-        ClearTargetLock();
         return;
     }
     dbg.entities = static_cast<int>(snapshot->entities.size());
@@ -2370,6 +2399,18 @@ void Tick()
 
     if (!cfg.KeepLockAfterVehicleExit)
         g_vehicleExitLockUntilMs = 0;
+
+    const std::uint64_t nowMs = GetTickCount64();
+    if (snapshot->entities.empty()) {
+        const bool vehicleGrace = WaitingForVehicleExit(cfg.KeepLockAfterVehicleExit, false, false, nowMs);
+        if (!vehicleGrace)
+            MarkTargetLost(nowMs);
+        dbg.reason = vehicleGrace ? "waiting for vehicle exit target" : "no entities";
+        clearLastRejected();
+        stopAiming();
+        resetSmoothing();
+        return;
+    }
 
     // One-off debug metadata dump (Debug builds only so Release never stalls
     // the first active tick or writes diagnostic files to C:\).
@@ -2428,13 +2469,14 @@ void Tick()
         NearestBoneState bone{};
         bool inVehicle = false;
     };
-    Candidate best, last, outsideHead;
+    Candidate best, last, outsideHead, recovered;
     float bestScore = 0.f;
     // If the local transform could not be resolved the origin would reject
     // every target on distance, so only apply the range filter when we have a
     // real local position.
     const bool haveLocalPosition = !snapshot->localPosition.IsZero();
-    const std::uint64_t nowMs = GetTickCount64();
+    const auto switchDelayMs = static_cast<std::uint64_t>(std::clamp(cfg.TargetSwitchDelay, 0, 1000));
+    const bool waitingForReplacement = g_lostTarget >= 0 && nowMs - g_targetLostMs < switchDelayMs;
     const float responseMs = cfg.ResponseMs > 0
         ? std::clamp(static_cast<float>(cfg.ResponseMs), 1.f, 250.f)
         : ResponseForSmoothness(eff.smoothness);
@@ -2467,6 +2509,7 @@ void Tick()
     };
 
     bool sawTrackedTarget = false;
+    bool lastInFov = false;
     for (const auto& ent : snapshot->entities) {
         if (ent.entityId == snapshot->localEntityId) continue;
         const bool tracked = ent.entityId == g_lastTarget;
@@ -2474,7 +2517,7 @@ void Tick()
         if (const char* why = AimTargetSkipReason(ent, cfg,
             haveLocalPosition ? &snapshot->localPosition : nullptr, snapshot->localIsPolice)) {
             if (tracked)
-                ClearTargetLock();
+                g_vehicleExitLockUntilMs = 0;
             noteRejected(ent, why);
             continue;
         }
@@ -2614,6 +2657,13 @@ void Tick()
         const Candidate candidate{ent.entityId, point, screen, leadMs, predictionSource, targetRadius, bone, ent.inVehicle};
         ++dbg.candidates;
 
+        if (tracked) {
+            last = candidate;
+            lastInFov = inFov;
+        }
+        if (waitingForReplacement && candidate.id == g_lostTarget)
+            recovered = candidate;
+
         if (isLocked || keepingAfterExit) {
             best = candidate;
             break;
@@ -2622,8 +2672,6 @@ void Tick()
             outsideHead = candidate;
             continue;
         }
-        if (tracked) last = candidate;
-
         float score = distance;
         if (cfg.TargetPriority == 1) {
             // 3D Proximity
@@ -2645,20 +2693,27 @@ void Tick()
         g_lastRejected = closestRejected;
     }
 
-    // An exit can briefly remove the occupant from the snapshot. Use the
-    // same window for that gap so another actor cannot take over the lock.
-    if (cfg.KeepLockAfterVehicleExit && !sawTrackedTarget && g_lastTargetInVehicle) {
-        g_vehicleExitLockUntilMs = nowMs + kVehicleExitLockMs;
-        g_lastTargetInVehicle = false;
-    }
-    if (nowMs < g_vehicleExitLockUntilMs && best.id != g_lastTarget) {
+    if (WaitingForVehicleExit(cfg.KeepLockAfterVehicleExit, sawTrackedTarget, last.id >= 0, nowMs)) {
         dbg.reason = "waiting for vehicle exit target";
         stopAiming();
         resetSmoothing();
         return;
     }
 
+    if (last.id < 0)
+        MarkTargetLost(nowMs);
+
     if (best.id < 0) best = outsideHead;
+    if (g_lostTarget >= 0 && nowMs - g_targetLostMs < switchDelayMs) {
+        if (recovered.id < 0) {
+            dbg.reason = "waiting for target switch delay";
+            stopAiming();
+            resetSmoothing();
+            return;
+        }
+        best = recovered;
+    }
+
     if (best.id < 0) {
         if (closestRejected.entityId >= 0) {
             static std::uint64_t s_lastRejLogMs = 0;
@@ -2674,11 +2729,9 @@ void Tick()
         dbg.reason = "no target in FOV";
         stopAiming();
         resetSmoothing();
-        ClearTargetLock();
         return;
     }
-    if (best.id != g_lastTarget && last.id >= 0 && cfg.TargetSwitchDelay > 0 &&
-        (nowMs - g_lastTargetSwitchMs) < static_cast<std::uint64_t>(cfg.TargetSwitchDelay)) {
+    if (best.id != g_lastTarget && lastInFov && nowMs - g_lastTargetSwitchMs < switchDelayMs) {
         best = last;
     }
     const int bestId = best.id;
@@ -2692,6 +2745,7 @@ void Tick()
         g_lastTargetSwitchMs = nowMs;
         g_vehicleExitLockUntilMs = 0;
     }
+    g_lostTarget = -1;
     g_lastTarget = bestId;
     g_lastTargetInVehicle = best.inVehicle;
     dbg.target = bestId;

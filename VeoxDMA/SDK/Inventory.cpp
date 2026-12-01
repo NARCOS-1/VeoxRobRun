@@ -4,7 +4,10 @@
 #include "RobRunMemory.h"
 #include "Il2Cpp.h"
 #include "Memory.h"
+#include "Misc/Diag.h"
+#include "WorldEntities.h"
 #include <algorithm>
+#include <limits>
 
 namespace RobRunInventory {
 
@@ -27,6 +30,29 @@ DecodedSlot DecodeSlot(std::uint32_t raw)
 
 namespace {
 
+struct BagReadStats {
+    const char* stage = "local character missing";
+    std::size_t slots = 0;
+    std::size_t dataObjects = 0;
+    std::size_t sampled = 0;
+    std::size_t occupied = 0;
+    std::size_t unpriced = 0;
+    const char* cost = "not reached";
+
+    ~BagReadStats()
+    {
+        char line[200]{};
+        std::snprintf(line, sizeof(line),
+            "%s, slots=%zu data=%zu read=%zu occupied=%zu unpriced=%zu cost=%s",
+            stage, slots, dataObjects, sampled, occupied, unpriced, cost);
+        static thread_local std::string previous;
+        if (previous != line) {
+            previous = line;
+            VeoxDiag("[Bag value] %s", line);
+        }
+    }
+};
+
 std::uintptr_t ReadFieldPtr(std::uintptr_t object, const char* fieldName,
     std::uintptr_t fallbackOffset)
 {
@@ -40,16 +66,23 @@ std::uintptr_t ReadFieldPtr(std::uintptr_t object, const char* fieldName,
     return fallbackOffset ? RobRunMemory::ReadPtr(object + fallbackOffset) : 0;
 }
 
-std::uint32_t ReadPackedValue(std::uintptr_t dataObject)
+std::uintptr_t PackedValueAddress(std::uintptr_t dataObject)
 {
-    if (!dataObject) return 0;
-    const std::uintptr_t klass = Il2Cpp::ClassOf(dataObject);
-    Il2Cpp::Field field{};
-    if (klass && Il2Cpp::FindField(klass, "_value", field, true) &&
-        field.offset > 0 && field.offset < 0x1000) {
-        return RobRunMemory::ReadUInt32(dataObject + static_cast<std::uintptr_t>(field.offset));
-    }
-    return RobRunMemory::ReadUInt32(dataObject + rr::InventorySlotData::Value);
+    return Il2Cpp::IsClass(dataObject, "InventorySlotData")
+        ? dataObject + rr::InventorySlotData::Value : 0;
+}
+
+bool ReadInventorySlots(std::uintptr_t slotsModel, std::vector<RobRunMemory::RefDictEntry>& entries)
+{
+    constexpr int maxGridSlots = 64 * 256;
+    const auto resolved = ReadFieldPtr(slotsModel, "_models", 0);
+    if (resolved && RobRunMemory::ReadDictRefFresh(resolved, entries, maxGridSlots, true))
+        return true;
+
+    std::uintptr_t native = 0;
+    return RobRunMemory::ReadBytesFresh(slotsModel + rr::InventorySlotsModel::Models,
+               &native, sizeof(native)) && native && native != resolved &&
+        RobRunMemory::ReadDictRefFresh(native, entries, maxGridSlots, true);
 }
 
 bool ReadDefinition(std::uintptr_t definition, ItemDefinition& out)
@@ -69,13 +102,48 @@ bool ReadDefinition(std::uintptr_t definition, ItemDefinition& out)
     return out.index >= 0 || !out.id.empty();
 }
 
-std::int32_t ReadCoinsData(std::uintptr_t coinsByDataModel)
+bool ReadCoinsData(std::uintptr_t coinsByDataModel, std::int32_t& coins)
 {
-    if (coinsByDataModel <= 0x10000) return 0;
+    if (coinsByDataModel <= 0x10000) return false;
     const std::uintptr_t dataObj = RobRunMemory::ReadPtr(
         coinsByDataModel + rr::CoinsByDataModel::Data);
-    if (dataObj <= 0x10000) return 0;
-    return RobRunMemory::ReadInt32(dataObj + rr::CoinsByDataModel::Value);
+    std::int32_t value = 0;
+    if (dataObj <= 0x10000 ||
+        !RobRunMemory::ReadBytes(dataObj + rr::CoinsByDataModel::Value, &value, sizeof(value)))
+        return false;
+    coins = value;
+    return true;
+}
+
+void ApplyBagValues(State& out, bool completeGrid, bool allItemsPriced,
+    std::int64_t cash, std::int64_t items, bool hasItems)
+{
+    // Only a complete grid can establish a zero. Preserve a reported game
+    // value when some slots or prices could not be read.
+    const bool complete = completeGrid && allItemsPriced;
+    if (!complete && (out.bagValuesValid || cash + items == 0))
+        return;
+
+    constexpr std::int64_t maxValue = std::numeric_limits<std::int32_t>::max();
+    out.inventoryTotalValue = static_cast<std::int32_t>(std::min(cash + items, maxValue));
+    out.inventoryCashValue = static_cast<std::int32_t>(std::min(cash, maxValue));
+    out.inventoryItemsValue = static_cast<std::int32_t>(std::min(items, maxValue));
+    out.bagValuesValid = true;
+    out.bagValuesEstimated = hasItems;
+    out.bagValuesPartial = !complete;
+}
+
+std::int64_t ItemSlotValue(const DecodedSlot& slot, const RobRunWorld::InventoryItemValue& item)
+{
+    std::int64_t price = item.sellPrice;
+    if (item.durability > 0) {
+        const int remaining = std::max(0, item.durability - slot.durability);
+        price = price * remaining / item.durability;
+    }
+    const int count = item.stackable ? slot.payload : 1;
+    const std::int64_t ammo = item.loadedAmmoPrice > 0
+        ? static_cast<std::int64_t>(item.loadedAmmoPrice) * slot.payload : 0;
+    return price * count + ammo;
 }
 
 std::wstring ReadItemIdFromModel(std::uintptr_t itemModel)
@@ -131,13 +199,23 @@ std::uintptr_t ReadBackpackDefinition(std::uintptr_t inventory)
 bool Read(std::uintptr_t battleModel, std::uintptr_t localCharacterModel,
     State& out, bool readCatalog)
 {
+    BagReadStats bagStats;
     out = State{};
+    if (battleModel > 0x10000) {
+        out.coinsValid = ReadCoinsData(
+            RobRunMemory::ReadPtr(battleModel + rr::BattleModel::CoinsModel), out.coins);
+        ReadCoinsData(RobRunMemory::ReadPtr(battleModel + rr::BattleModel::CryptoCoinsModel),
+            out.cryptoCoins);
+    }
+
     if (localCharacterModel <= 0x10000) return false;
 
+    bagStats.stage = "private model missing";
     const std::uintptr_t privateModel = RobRunMemory::ReadPtr(
         localCharacterModel + rr::BattleCharacterModel::PrivateModel);
     if (privateModel <= 0x10000) return false;
 
+    bagStats.stage = "inventory model missing";
     const std::uintptr_t inventory = RobRunMemory::ReadPtr(
         privateModel + rr::BattleCharacterPrivateModel::Inventory);
     if (inventory <= 0x10000) return false;
@@ -165,18 +243,39 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t localCharacterModel,
     if (out.maxLines > 0) out.activeLines = std::min(out.activeLines, out.maxLines);
 
     const std::uintptr_t slotsModel = RobRunMemory::ReadPtr(
-        inventory + rr::InventorySlotsModel::Models);
+        inventory + rr::CharacterInventoryModel::Slots);
+    bool completeGrid = false;
+    bool allItemsPriced = true;
+    std::int64_t bagCash = 0;
+    std::int64_t bagItems = 0;
+    bool hasBagItems = false;
+    bagStats.stage = "slots model missing";
     if (slotsModel > 0x10000) {
-        const std::uintptr_t models = ReadFieldPtr(slotsModel, "_models", rr::InventorySlotsModel::Models);
+        bagStats.stage = "slot dictionary unreadable or empty";
         std::vector<RobRunMemory::RefDictEntry> entries;
-        if (RobRunMemory::ReadDictRef(models, entries)) {
-            out.slots.reserve(entries.size());
+        if (ReadInventorySlots(slotsModel, entries) && !entries.empty()) {
+            bagStats.stage = "slot dictionary read";
+            bagStats.slots = entries.size();
+            struct SlotSample {
+                Slot slot;
+                std::uintptr_t packedAddress = 0;
+                std::uint32_t packed = 0;
+                DWORD bytesRead = 0;
+            };
+            std::vector<SlotSample> samples;
+            samples.reserve(entries.size());
+            Memory::ScopedScatter scatter(TargetProcess);
+            completeGrid = true;
             for (const auto& entry : entries) {
                 const std::uintptr_t description = entry.key;
                 const std::uintptr_t slotModel = entry.value;
-                if (description <= 0x10000 || slotModel <= 0x10000) continue;
+                if (description <= 0x10000 || slotModel <= 0x10000) {
+                    completeGrid = false;
+                    continue;
+                }
 
-                Slot slot{};
+                SlotSample& sample = samples.emplace_back();
+                Slot& slot = sample.slot;
                 RobRunMemory::ReadString(
                     RobRunMemory::ReadPtr(description + rr::InventorySlotDescription::Id), slot.id);
                 slot.index = RobRunMemory::ReadInt32(description + rr::InventorySlotDescription::Index);
@@ -186,15 +285,56 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t localCharacterModel,
                 const std::uintptr_t stack = RobRunMemory::ReadPtr(
                     slotModel + rr::InventorySlotModel::Stack);
 
-                std::uintptr_t data = ReadFieldPtr(item, "_data", rr::InventoryItemModel::Data);
-                if (data <= 0x10000)
-                    data = ReadFieldPtr(stack, "_data", rr::InventoryStackModel::Data);
+                sample.packedAddress = PackedValueAddress(
+                    ReadFieldPtr(item, "_data", rr::InventoryItemModel::Data));
+                if (!sample.packedAddress)
+                    sample.packedAddress = PackedValueAddress(
+                        ReadFieldPtr(stack, "_data", rr::InventoryStackModel::Data));
 
-                const DecodedSlot decoded = DecodeSlot(ReadPackedValue(data));
+                if (sample.packedAddress) ++bagStats.dataObjects;
+                if (scatter.handle && sample.packedAddress)
+                    TargetProcess.PrepareScatterRead(scatter.handle, sample.packedAddress, sizeof(sample.packed),
+                        &sample.packed, &sample.bytesRead);
+            }
+            if (scatter.handle && !samples.empty())
+                TargetProcess.ExecuteScatterRead(scatter.handle);
+
+            out.slots.reserve(samples.size());
+            for (auto& sample : samples) {
+                const bool packedRead = sample.bytesRead == sizeof(sample.packed) ||
+                    (sample.packedAddress && RobRunMemory::ReadBytesFresh(
+                        sample.packedAddress, &sample.packed, sizeof(sample.packed)));
+                if (!packedRead)
+                    completeGrid = false;
+                else
+                    ++bagStats.sampled;
+                const DecodedSlot decoded = DecodeSlot(packedRead ? sample.packed : 0);
+                Slot& slot = sample.slot;
                 slot.empty = decoded.empty;
                 slot.durability = decoded.durability;
                 slot.itemIndex = decoded.itemIndex;
                 slot.quantity = decoded.empty ? 0 : (decoded.payload > 0 ? decoded.payload : 1);
+
+                if (packedRead && !decoded.empty) {
+                    ++bagStats.occupied;
+                    RobRunWorld::InventoryItemValue value{};
+                    if (!RobRunWorld::FindInventoryItemValue(decoded.itemIndex, value)) {
+                        allItemsPriced = false;
+                        ++bagStats.unpriced;
+                    } else if (value.cash) {
+                        bagCash += decoded.payload;
+                    } else if (value.sellPrice < 0) {
+                        allItemsPriced = false;
+                        ++bagStats.unpriced;
+                    } else {
+                        hasBagItems = true;
+                        bagItems += ItemSlotValue(decoded, value);
+                        if (value.loadedAmmoPrice < 0 && decoded.payload > 0) {
+                            allItemsPriced = false;
+                            ++bagStats.unpriced;
+                        }
+                    }
+                }
 
                 out.slots.push_back(std::move(slot));
             }
@@ -205,20 +345,25 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t localCharacterModel,
     if (readCatalog && s_cachedCatalog.empty())
         ReadCatalog(s_cachedCatalog);
 
-    if (battleModel > 0x10000) {
-        out.coins = ReadCoinsData(RobRunMemory::ReadPtr(battleModel + rr::BattleModel::CoinsModel));
-        out.cryptoCoins = ReadCoinsData(RobRunMemory::ReadPtr(battleModel + rr::BattleModel::CryptoCoinsModel));
+    std::uintptr_t costModel = 0;
+    std::int32_t costs[5]{};
+    bagStats.cost = "unreadable";
+    if (RobRunMemory::ReadBytesFresh(localCharacterModel + rr::BattleCharacterModel::RobberInventoryCost,
+            &costModel, sizeof(costModel)) &&
+        Il2Cpp::IsClass(costModel, "RobberInventoryCostModel") &&
+        RobRunMemory::ReadBytesFresh(costModel + rr::RobberInventoryCostModel::CharacterInventory,
+            costs, sizeof(costs))) {
+        out.inventoryTotalValue = costs[0];
+        out.vehicleTotalValue = costs[1];
+        out.equipValue = costs[2];
+        out.inventoryCashValue = costs[3];
+        out.inventoryItemsValue = costs[4];
+        out.bagValuesValid = costs[0] >= 0 && costs[3] >= 0 && costs[4] >= 0 &&
+            (costs[0] > 0 || costs[3] > 0 || costs[4] > 0);
+        bagStats.cost = out.bagValuesValid ? "populated" : "zero or invalid";
     }
 
-    const std::uintptr_t costModel = RobRunMemory::ReadPtr(
-        localCharacterModel + rr::BattleCharacterModel::RobberInventoryCost);
-    if (costModel > 0x10000) {
-        out.inventoryTotalValue = RobRunMemory::ReadInt32(costModel + rr::RobberInventoryCostModel::CharacterInventory);
-        out.vehicleTotalValue   = RobRunMemory::ReadInt32(costModel + rr::RobberInventoryCostModel::VehicleInventory);
-        out.equipValue          = RobRunMemory::ReadInt32(costModel + rr::RobberInventoryCostModel::CharacterEquip);
-        out.inventoryCashValue  = RobRunMemory::ReadInt32(costModel + rr::RobberInventoryCostModel::CharacterInventoryCash);
-        out.inventoryItemsValue = RobRunMemory::ReadInt32(costModel + rr::RobberInventoryCostModel::CharacterInventoryItems);
-    }
+    ApplyBagValues(out, completeGrid, allItemsPriced, bagCash, bagItems, hasBagItems);
 
     const std::uintptr_t armorModel = RobRunMemory::ReadPtr(
         privateModel + rr::BattleCharacterPrivateModel::InitArmorModel);
@@ -302,45 +447,44 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t localCharacterModel,
     return true;
 }
 
-bool ReadCatalog(std::vector<ItemDefinition>& out)
+bool ReadItemDescriptions(std::vector<std::uintptr_t>& out)
 {
     out.clear();
 
-    const std::uintptr_t klass = Il2Cpp::FindClassByName("InventoryItemDescriptions");
-    if (!klass) return false;
+    const auto readEnum = [&out](std::uintptr_t itemEnum) {
+        if (!Il2Cpp::IsClassOrDerived(itemEnum, "ReadOnlyEnum`1"))
+            return false;
+        const auto list = ReadFieldPtr(itemEnum, "_items", rr::InventoryItemDescriptions::EnumItemsList);
+        return Il2Cpp::IsClass(list, "List`1") &&
+            RobRunMemory::ReadListFresh(list, out, rr::PackedSlot::ItemMask) && !out.empty();
+    };
 
-    const std::uintptr_t statics = Il2Cpp::StaticFields(klass);
-    if (!statics) return false;
-
-    const std::uintptr_t cash = RobRunMemory::ReadPtr(
-        statics + rr::InventoryItemDescriptions::StaticCash1);
-    if (cash > 0x10000) {
-        ItemDefinition definition{};
-        if (ReadDefinition(cash, definition))
-            out.push_back(std::move(definition));
+    const auto gameModels = RobRunMemory::ReadPtr(Il2Cpp::Base() + rr::TypeInfo::GameModels);
+    if (Il2Cpp::ClassNameOfClass(gameModels) == "GameModels") {
+        const auto references = RobRunMemory::ReadPtr(Il2Cpp::StaticFields(gameModels));
+        if (Il2Cpp::IsClass(references, "References") &&
+            readEnum(RobRunMemory::ReadPtr(references + rr::InventoryItemDescriptions::ReferencesItemEnum)))
+            return true;
     }
 
-    const std::uintptr_t itemEnum = RobRunMemory::ReadPtr(
-        statics + rr::InventoryItemDescriptions::StaticItemEnum);
-    if (itemEnum <= 0x10000) return !out.empty();
+    const auto descriptionClass = Il2Cpp::FindClassByName("InventoryItemDescriptions");
+    const auto statics = Il2Cpp::StaticFields(descriptionClass);
+    return statics && readEnum(RobRunMemory::ReadPtr(statics + rr::InventoryItemDescriptions::StaticItemEnum));
+}
 
-    Il2Cpp::Field itemsField{};
-    const std::uintptr_t enumClass = Il2Cpp::ClassOf(itemEnum);
-    if (!enumClass || !Il2Cpp::FindField(enumClass, "_items", itemsField, true) ||
-        itemsField.offset <= 0 || itemsField.offset >= 0x1000) {
-        return !out.empty();
-    }
-
-    const std::uintptr_t list = RobRunMemory::ReadPtr(
-        itemEnum + static_cast<std::uintptr_t>(itemsField.offset));
+bool ReadCatalog(std::vector<ItemDefinition>& out)
+{
+    out.clear();
     std::vector<std::uintptr_t> definitions;
-    if (!RobRunMemory::ReadList(list, definitions)) return !out.empty();
+    if (!ReadItemDescriptions(definitions)) return false;
 
     out.reserve(definitions.size());
-    for (std::uintptr_t definition : definitions) {
+    for (std::size_t index = 0; index < definitions.size(); ++index) {
         ItemDefinition item{};
-        if (ReadDefinition(definition, item))
+        if (ReadDefinition(definitions[index], item) && !item.id.empty()) {
+            item.index = static_cast<int>(index);
             out.push_back(std::move(item));
+        }
     }
     return !out.empty();
 }

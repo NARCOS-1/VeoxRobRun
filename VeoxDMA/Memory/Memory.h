@@ -308,6 +308,7 @@ public:
 	 * \param size the size of buffer
 	 */
 	void AddScatterReadRequest(VMMDLL_SCATTER_HANDLE handle, uint64_t address, void* buffer, size_t size);
+	void PrepareScatterRead(VMMDLL_SCATTER_HANDLE handle, uint64_t address, size_t size, void* buffer, DWORD* bytesRead);
 	bool AddScatterWriteRequest(VMMDLL_SCATTER_HANDLE handle, uint64_t address, void* buffer, size_t size);
 	template <typename T>
 	bool AddScatterWriteRequest(VMMDLL_SCATTER_HANDLE handle, uint64_t addr, T value) const

@@ -4,6 +4,8 @@
 #include "MapSpriteData.h"
 #include "EspDraw.h"
 #include "IconSprites.h"
+#include "WorldEsp.h"
+#include "HouseInfo.h"
 #include "ConfigInstance.h"
 #include "RobRunReader.h"
 #include "RobRunMemory.h"
@@ -365,18 +367,17 @@ struct RoleMarker {
 RoleMarker GetRoleMarker(int role, const std::string& roleName)
 {
 	const auto& pcfg = ConfigInstance.Player;
-	const std::string label = RobRunReader::RoleLabel(role, roleName);
-
-	if (label == "Criminal")
-		return { "C", Esp::D2DColorToImU32(pcfg.CriminalColour) };
-	if (label == "Police Officer")
-		return { "P", Esp::D2DColorToImU32(pcfg.PoliceColour) };
-	if (label == "Civilian")
-		return { "CI", Esp::D2DColorToImU32(pcfg.CivilianColour) };
-	if (label == "Hubber")
-		return { "CI", Esp::D2DColorToImU32(pcfg.HubberColour) };
-
-	return { "CI", IM_COL32(220, 220, 100, 255) };
+	using RobRunReader::PlayerRole;
+	switch (RobRunReader::RoleIdentity(role, roleName)) {
+	case PlayerRole::Robber: return { "R", Esp::D2DColorToImU32(pcfg.CriminalColour) };
+	case PlayerRole::Cop: return { "CP", Esp::D2DColorToImU32(pcfg.PoliceColour) };
+	case PlayerRole::Citizen: return { "CI", Esp::D2DColorToImU32(pcfg.CivilianColour) };
+	case PlayerRole::Settler: return { "ST", Esp::D2DColorToImU32(pcfg.CivilianColour) };
+	case PlayerRole::Hubber: return { "HU", Esp::D2DColorToImU32(pcfg.HubberColour) };
+	case PlayerRole::Prisoner: return { "PR", IM_COL32(232, 181, 120, 255) };
+	case PlayerRole::ClanBattleMember: return { "CB", IM_COL32(192, 165, 235, 255) };
+	default: return { "?", IM_COL32(170, 174, 186, 255) };
+	}
 }
 
 } // namespace
@@ -629,6 +630,98 @@ static bool EvaluateLootEntity(const RobRunWorld::Entity& ent, const Vector3& lo
 	}
 	out.text = std::move(text);
 	return true;
+}
+
+static float HouseMapRange()
+{
+	const auto& world = ConfigInstance.World;
+	if (!world.Enabled || !world.HouseEsp) return 0.f;
+	const int global = ConfigInstance.LootFilter.GlobalMaxDistance;
+	return static_cast<float>(global > 0 ? std::min(global, world.HouseMaxDistance) : world.HouseMaxDistance);
+}
+
+template <typename Project>
+static const RobRunWorld::PlotInfo* DrawHouseMapPins(const RobRunReader::Snapshot* snapshot,
+	ImDrawList* draw, Project project, bool fullMap, bool interactive, int& hoveredDistance)
+{
+	const float range = HouseMapRange();
+	if (range <= 0.f || !snapshot || !snapshot->radarPlots || !snapshot->radarPlots->valid ||
+		!RobRunMemory::Finite(snapshot->localPosition) || snapshot->localPosition.IsZero()) return nullptr;
+	const RobRunWorld::PlotInfo* hovered = nullptr;
+	float nearest = 121.f;
+	const auto mouse = ImGui::GetMousePos();
+	const auto now = GetTickCount64();
+	for (const auto& plot : snapshot->radarPlots->plots) {
+		const float distance = Distance(plot.position, snapshot->localPosition);
+		ImVec2 point;
+		if (!project(plot.position, point)) continue;
+		const auto color = plot.lastSeen ? IM_COL32(154, 164, 177, 225) : IM_COL32(100, 210, 255, 245);
+		draw->AddCircleFilled(point, 8.f, IM_COL32(19, 27, 36, 245));
+		draw->AddTriangle(ImVec2(point.x - 5.f, point.y), ImVec2(point.x, point.y - 5.f),
+			ImVec2(point.x + 5.f, point.y), color, 1.4f);
+		draw->AddRect(ImVec2(point.x - 3.5f, point.y), ImVec2(point.x + 3.5f, point.y + 4.f), color);
+		if (interactive) {
+			const float dx = point.x - mouse.x, dy = point.y - mouse.y;
+			if (dx * dx + dy * dy < nearest) {
+				nearest = dx * dx + dy * dy;
+				hovered = &plot;
+				hoveredDistance = static_cast<int>(distance);
+			}
+		}
+		if (!plot.lastSeen && ConfigInstance.World.ShowWorkbenchLabels && plot.mainBuilding.moneyTable) {
+			const auto& table = *plot.mainBuilding.moneyTable;
+			ImVec2 tablePoint;
+			if (table.hasPosition && Distance(table.position, snapshot->localPosition) <= range &&
+				project(table.position, tablePoint)) {
+				const auto status = HouseInfo::MoneyStatus(table, now);
+				draw->AddCircleFilled(tablePoint, 3.5f, IM_COL32(255, 213, 100, 245));
+				if (fullMap && (status.starts_with("ETA ") || status == "Paused"))
+					Esp::DrawOutlinedText(draw, ImVec2(tablePoint.x + 6.f, tablePoint.y),
+						IM_COL32(255, 219, 130, 255), ImGui::GetFont(), ImGui::GetFontSize(), status.c_str());
+			}
+		}
+	}
+	return hovered;
+}
+
+struct HouseMapSelection {
+	std::uint64_t session = 0;
+	std::optional<int> selected;
+};
+
+static void DrawHouseMapCard(const RobRunReader::Snapshot* snapshot, const RobRunWorld::PlotInfo* hovered,
+	int hoveredDistance, HouseMapSelection& selection, const char* title, bool open)
+{
+	const auto session = snapshot ? snapshot->sessionGeneration : 0;
+	if (session != selection.session || !open || !snapshot || !snapshot->radarPlots || !snapshot->radarPlots->valid ||
+		HouseMapRange() <= 0.f) {
+		selection = { session, std::nullopt };
+		return;
+	}
+	if (hovered) {
+		const auto age = HouseInfo::LastSeenLabel(*hovered, GetTickCount64());
+		ImGui::SetTooltip("House slot %d [%dm]%s%s", hovered->slotIndex, hoveredDistance,
+			age.empty() ? "" : "\n", age.c_str());
+		if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+			selection.selected = hovered->plotId;
+	}
+	if (ImGui::IsKeyPressed(ImGuiKey_Escape)) selection.selected.reset();
+	if (!selection.selected) return;
+	const auto& plots = snapshot->radarPlots->plots;
+	const auto found = std::find_if(plots.begin(), plots.end(),
+		[&](const auto& plot) { return plot.plotId == *selection.selected; });
+	if (found == plots.end() || snapshot->localPosition.IsZero()) {
+		selection.selected.reset();
+		return;
+	}
+	bool visible = true;
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	ImGui::SetNextWindowSize(ImVec2(std::min(420.f, display.x * 0.48f),
+		std::min(510.f, display.y * 0.68f)), ImGuiCond_FirstUseEver);
+	if (ImGui::Begin(title, &visible, ImGuiWindowFlags_NoSavedSettings))
+		DrawHouseDetailsContent(*found, *snapshot, static_cast<int>(Distance(found->position, snapshot->localPosition)));
+	ImGui::End();
+	if (!visible) selection.selected.reset();
 }
 
 void Draw()
@@ -950,6 +1043,12 @@ void Draw()
 		dl->AddLine(radarCenter, tip, IM_COL32(50, 255, 120, 255), 2.0f);
 	}
 
+	int hoveredDistance = 0;
+	DrawHouseMapPins(snapshot.get(), dl, [&](const Vector3& position, ImVec2& point) {
+		point = WorldToRadar(position, localPos, localYaw, cfg.RotateWithCamera, side, radarCenter, cfg.Zoom);
+		const float dx = point.x - radarCenter.x, dy = point.y - radarCenter.y;
+		return dx * dx + dy * dy <= side * side * 0.25f;
+	}, false, false, hoveredDistance);
 	dl->PopClipRect();
 
 	if (ImGui::IsWindowHovered()) {
@@ -1251,8 +1350,9 @@ void DrawFullMap()
 			dl->AddText(ImVec2(tp.x + 1.f, tp.y + 1.f), IM_COL32(0, 0, 0, 255), txt);
 			dl->AddText(tp, badgeCol, txt);
 
-			if (cfg.ShowPlayerNames && !ent.nickname.empty() && !isLocal) {
-				const std::string& nm = ent.nicknameUtf8;
+			if (cfg.ShowPlayerNames && !isLocal) {
+				const auto role = RobRunReader::RoleLabel(ent.role, ent.roleName);
+				const auto nm = ent.nicknameUtf8.empty() ? role : ent.nicknameUtf8 + " | " + role;
 				ImVec2 ns = ImGui::CalcTextSize(nm.c_str());
 				ImVec2 np(sp.x - ns.x * 0.5f, sp.y + r + 2.f);
 				dl->AddText(ImVec2(np.x + 1.f, np.y + 1.f), IM_COL32(0, 0, 0, 200),
@@ -1262,6 +1362,12 @@ void DrawFullMap()
 		}
 	}
 
+	int hoveredDistance = 0;
+	const bool houseInput = Overlay::MenuOpen();
+	const auto* hoveredHouse = DrawHouseMapPins(snapshot.get(), dl, [&](const Vector3& position, ImVec2& point) {
+		point = worldToScreen(position.x, position.z);
+		return point.x >= clipMin.x && point.x <= clipMax.x && point.y >= clipMin.y && point.y <= clipMax.y;
+	}, true, houseInput && ImGui::IsWindowHovered(), hoveredDistance);
 	dl->PopClipRect();
 
 	// Zoom with mouse wheel, pan with middle-drag
@@ -1283,6 +1389,8 @@ void DrawFullMap()
 	ImGui::End();
 	ImGui::PopStyleColor(3);
 	ImGui::PopStyleVar(2);
+	static HouseMapSelection houseSelection;
+	DrawHouseMapCard(snapshot.get(), hoveredHouse, hoveredDistance, houseSelection, "House Info##radar", houseInput);
 }
 
 namespace {
@@ -1298,22 +1406,24 @@ ImU32 GetInGameMapRoleColor(int role, const std::string& roleName, bool isTeamma
 	if (isTeammate)
 		return toCol(ConfigInstance.Player.TeammateColour);
 	const auto& rcfg = ConfigInstance.Radar;
-	const std::string label = RobRunReader::RoleLabel(role, roleName);
-	if (label == "Criminal")
+	using RobRunReader::PlayerRole;
+	const auto identity = RobRunReader::RoleIdentity(role, roleName);
+	if (identity == PlayerRole::Robber)
 		return toCol(rcfg.MapCriminalColour);
-	if (label == "Police Officer")
+	if (identity == PlayerRole::Cop)
 		return toCol(rcfg.MapPoliceColour);
-	if (label == "Civilian" || label == "Hubber")
+	if (identity == PlayerRole::Citizen || identity == PlayerRole::Settler || identity == PlayerRole::Hubber)
 		return toCol(rcfg.MapCivilianColour);
-	return toCol(rcfg.MapCriminalColour);
+	return GetRoleMarker(role, roleName).color;
 }
 
 int RolePriority(int role, const std::string& roleName, bool isTeammate)
 {
 	if (isTeammate) return 1;
-	const std::string label = RobRunReader::RoleLabel(role, roleName);
-	if (label == "Criminal") return 4;
-	if (label == "Police Officer") return 3;
+	using RobRunReader::PlayerRole;
+	const auto identity = RobRunReader::RoleIdentity(role, roleName);
+	if (identity == PlayerRole::Robber) return 4;
+	if (identity == PlayerRole::Cop) return 3;
 	return 2;
 }
 
@@ -1900,6 +2010,19 @@ void DrawInGameMapOverlay()
 
 	dl->PushClipRect(ImVec2(clipMinX, clipMinY), ImVec2(clipMaxX, clipMaxY), true);
 
+	if (isFull && snapshot->world && snapshot->world->valid) {
+		const auto visibility = RobRunReader::GetKeyDoorVisibility();
+		const auto nowMs = GetTickCount64();
+		for (const auto& door : snapshot->world->keyDoors) {
+			ImVec2 point{};
+			if (!visibility.Shows(door.group) || !worldToMap(door.position, point))
+				continue;
+			const auto status = snapshot->world->KeyDoorMapStatusAt(door, nowMs);
+			const auto label = Esp::KeyDoorMarkerLabel(door, status, nowMs);
+			Esp::DrawKeyDoorMarker(dl, point, font, std::clamp(7.f * scale, 11.f, 18.f), label, status);
+		}
+	}
+
 	// 1. Optional valuables/loot, cargo & dropped bags (drawn underneath vehicles/players)
 	if (snapshot->world && snapshot->world->valid &&
 		(cfg.InGameMapValuables || cfg.InGameMapCargo || cfg.InGameMapDroppedBags))
@@ -2142,7 +2265,7 @@ void DrawInGameMapOverlay()
 					if (!occ.occupied || prio > occ.priority) {
 						occ.occupied = true;
 						occ.priority = prio;
-						occ.isPolice = (RobRunReader::RoleLabel(ent.role, ent.roleName) == "Police Officer");
+						occ.isPolice = (RobRunReader::RoleIdentity(ent.role, ent.roleName) == RobRunReader::PlayerRole::Cop);
 						occ.color = GetInGameMapRoleColor(ent.role, ent.roleName, isTeammate);
 						if (std::isfinite(ent.position.x) && std::isfinite(ent.position.z)) {
 							occ.driverPos = ent.position;
@@ -2265,8 +2388,8 @@ void DrawInGameMapOverlay()
 
 			const bool isPoliceVeh =
 				(occ.occupied && occ.isPolice) ||
-				(!occ.occupied && remembered && RobRunReader::RoleLabel(remembered->role, remembered->roleName) == "Police Officer") ||
-				(!occ.occupied && !remembered && !mv.ownerRoleName.empty() && RobRunReader::RoleLabel(0, mv.ownerRoleName) == "Police Officer");
+				(!occ.occupied && remembered && RobRunReader::RoleIdentity(remembered->role, remembered->roleName) == RobRunReader::PlayerRole::Cop) ||
+				(!occ.occupied && !remembered && !mv.ownerRoleName.empty() && RobRunReader::RoleIdentity(0, mv.ownerRoleName) == RobRunReader::PlayerRole::Cop);
 
 			// Always keep police cars in their configured police car color (even when teammates/local are Police Officers)
 			if (isPoliceVeh && mv.kind != RobRunWorld::Kind::Helicopter) {
@@ -2335,6 +2458,11 @@ void DrawInGameMapOverlay()
 				continue;
 
 			const ImU32 col = GetInGameMapRoleColor(ent.role, ent.roleName, isTeammate);
+			std::string playerLabel;
+			if (isFull && cfg.InGameMapPlayerNames && font) {
+				const auto role = RobRunReader::RoleLabel(ent.role, ent.roleName);
+				playerLabel = ent.nicknameUtf8.empty() ? role : ent.nicknameUtf8 + " | " + role;
+			}
 
 			// When vehicle icons are enabled, players inside a vehicle are represented
 			// cleanly by their role-colored car/heli icon (with occupant name(s) above)
@@ -2343,14 +2471,14 @@ void DrawInGameMapOverlay()
 			if (cfg.InGameMapVehicles && inVeh) {
 				if (playerMatchedVeh[ei] < 0) {
 					DrawCarIcon(dl, pt, scale, col);
-					if (isFull && cfg.InGameMapPlayerNames && font && !ent.nicknameUtf8.empty()) {
-						const ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.f, ent.nicknameUtf8.c_str());
+					if (!playerLabel.empty()) {
+						const ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.f, playerLabel.c_str());
 						const ImVec2 textPos(pt.x - sz.x * 0.5f, pt.y - 8.f * scale - sz.y - 2.f);
 						dl->AddRectFilled(
 							ImVec2(textPos.x - 5.f, textPos.y - 2.f),
 							ImVec2(textPos.x + sz.x + 5.f, textPos.y + sz.y + 2.f),
 							IM_COL32(26, 28, 32, 225), 3.5f);
-						Esp::DrawOutlinedText(dl, textPos, col, font, fontSize, ent.nicknameUtf8.c_str());
+						Esp::DrawOutlinedText(dl, textPos, col, font, fontSize, playerLabel.c_str());
 					}
 				}
 				continue;
@@ -2368,8 +2496,8 @@ void DrawInGameMapOverlay()
 			}
 
 			// Player names are only shown on the fullscreen ('M') map, never on the minimap.
-			if (isFull && cfg.InGameMapPlayerNames && font && !ent.nicknameUtf8.empty()) {
-				const ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.f, ent.nicknameUtf8.c_str());
+			if (!playerLabel.empty()) {
+				const ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.f, playerLabel.c_str());
 				const ImVec2 textPos(pt.x - sz.x * 0.5f, pt.y - markerRadius - sz.y - 3.f);
 				const float padX = 5.f;
 				const float padY = 2.f;
@@ -2377,23 +2505,19 @@ void DrawInGameMapOverlay()
 					ImVec2(textPos.x - padX, textPos.y - padY),
 					ImVec2(textPos.x + sz.x + padX, textPos.y + sz.y + padY),
 					IM_COL32(26, 28, 32, 225), 3.5f);
-				Esp::DrawOutlinedText(dl, textPos, col, font, fontSize, ent.nicknameUtf8.c_str());
+				Esp::DrawOutlinedText(dl, textPos, col, font, fontSize, playerLabel.c_str());
 			}
 		}
 	}
 
-	// Top-center role counter strip (drawn after map markers, cached per snapshot)
+	// Role counter strip, cached per snapshot and rendered in its own HUD window.
 	if (font && cfg.RoleCounters && (isFull ? cfg.RoleCountersOnFullMap : cfg.RoleCountersOnMinimap)) {
 		struct CachedRoleStrip {
 			std::uint64_t stampUs = 0;
 			int scope = -1;
 			bool valid = false;
-			int unknown = 0;
-			char polBuf[24]{};
-			char civBuf[24]{};
-			char crmBuf[24]{};
-			char unkBuf[24]{};
-			char fullBuf[128]{};
+			Esp::RoleCounts counts;
+			std::array<std::string, 8> labels;
 		};
 		static CachedRoleStrip s_roleCache;
 		if (!s_roleCache.valid || s_roleCache.stampUs != snapshot->stampUs || s_roleCache.scope != cfg.RoleCounterScope) {
@@ -2426,20 +2550,13 @@ void DrawInGameMapOverlay()
 			s_roleCache.stampUs = snapshot->stampUs;
 			s_roleCache.scope = cfg.RoleCounterScope;
 			s_roleCache.valid = true;
-			s_roleCache.unknown = rc.unknown;
-			std::snprintf(s_roleCache.polBuf, sizeof(s_roleCache.polBuf), "Police %d", rc.police);
-			std::snprintf(s_roleCache.crmBuf, sizeof(s_roleCache.crmBuf), "Criminal %d", rc.criminal);
-			std::snprintf(s_roleCache.civBuf, sizeof(s_roleCache.civBuf), "Civil %d", rc.civilian);
-			std::snprintf(s_roleCache.unkBuf, sizeof(s_roleCache.unkBuf), "UNK %d", rc.unknown);
-			if (rc.unknown > 0) {
-				std::snprintf(s_roleCache.fullBuf, sizeof(s_roleCache.fullBuf),
-					"Police %d  Criminal %d  Civil %d  UNK %d",
-					rc.police, rc.criminal, rc.civilian, rc.unknown);
-			} else {
-				std::snprintf(s_roleCache.fullBuf, sizeof(s_roleCache.fullBuf),
-					"Police %d  Criminal %d  Civil %d",
-					rc.police, rc.criminal, rc.civilian);
-			}
+			s_roleCache.counts = rc;
+			s_roleCache.labels = {
+				"Cop " + std::to_string(rc.police), "Robber " + std::to_string(rc.criminal),
+				"Citizen " + std::to_string(rc.civilian), "Settler " + std::to_string(rc.settler),
+				"Clan Battle Member " + std::to_string(rc.clanBattleMember), "Prisoner " + std::to_string(rc.prisoner),
+				"Hubber " + std::to_string(rc.hubber), "Unknown " + std::to_string(rc.unknown)
+			};
 		}
 
 		auto toImCol = [](const D2D1::ColorF& c, int alpha) -> ImU32 {
@@ -2455,13 +2572,20 @@ void DrawInGameMapOverlay()
 			ImU32 dotCol;
 			ImU32 textCol;
 		};
-		const StripEntry entries[4] = {
-			{ s_roleCache.polBuf, toImCol(cfg.RoleCounterPoliceColour, 245),   IM_COL32(232, 236, 244, 245) },
-			{ s_roleCache.crmBuf, toImCol(cfg.RoleCounterCriminalColour, 245), IM_COL32(232, 236, 244, 245) },
-			{ s_roleCache.civBuf, toImCol(cfg.RoleCounterCivilianColour, 245), IM_COL32(232, 236, 244, 245) },
-			{ s_roleCache.unkBuf, IM_COL32(170, 174, 186, 110),                IM_COL32(200, 204, 214, 110) }
-		};
-		const int entryCount = (s_roleCache.unknown > 0) ? 4 : 3;
+		const auto& counts = s_roleCache.counts;
+		const std::array values{ counts.police, counts.criminal, counts.civilian, counts.settler,
+			counts.clanBattleMember, counts.prisoner, counts.hubber, counts.unknown };
+		const std::array<ImU32, 8> colors{ toImCol(cfg.RoleCounterPoliceColour, 245),
+			toImCol(cfg.RoleCounterCriminalColour, 245), toImCol(cfg.RoleCounterCivilianColour, 245),
+			toImCol(cfg.RoleCounterCivilianColour, 245), IM_COL32(192, 165, 235, 245),
+			IM_COL32(232, 181, 120, 245), toImCol(ConfigInstance.Player.HubberColour, 245),
+			IM_COL32(170, 174, 186, 140) };
+		std::array<StripEntry, 8> entries{};
+		int entryCount = 0;
+		for (std::size_t i = 0; i < values.size(); ++i) {
+			if (values[i] == 0 && i >= 3) continue;
+			entries[entryCount++] = {s_roleCache.labels[i].c_str(), colors[i], IM_COL32(232, 236, 244, 245)};
+		}
 
 		const float stripScale = std::clamp(cfg.InGameMapScale, 0.5f, 2.0f);
 		float stripFont = std::max(12.f, (isFull ? 15.f : 14.5f) * stripScale);
@@ -2471,7 +2595,7 @@ void DrawInGameMapOverlay()
 		float padX = (isFull ? 10.f : 8.f) * stripScale;
 		float padY = (isFull ? 4.5f : 4.f) * stripScale;
 
-		float widths[4]{};
+		float widths[8]{};
 		float maxH = stripFont;
 		float totalW = 0.f;
 		auto measureStrip = [&]() {
@@ -2488,7 +2612,7 @@ void DrawInGameMapOverlay()
 		};
 		measureStrip();
 
-		const float availW = std::min(rectW, clipMaxX - clipMinX) - 10.f;
+		const float availW = display.x - 10.f;
 		if (totalW > availW && availW > 40.f) {
 			const float fit = std::clamp(availW / totalW, 0.72f, 1.f);
 			stripFont *= fit;
@@ -2500,28 +2624,56 @@ void DrawInGameMapOverlay()
 			measureStrip();
 		}
 		if (totalW <= availW + 4.f && totalW > 0.f) {
-			const float stripCx = (clipMinX + clipMaxX) * 0.5f;
-			const float bgX0 = stripCx - totalW * 0.5f;
-			const float bgY0 = std::max(minY, clipMinY) + 8.f;
-			const float bgX1 = bgX0 + totalW;
-			const float bgY1 = bgY0 + maxH + padY * 2.f;
+			auto& placement = isFull ? ConfigInstance.Overlay.FullMapRoleCounterWindow
+				: ConfigInstance.Overlay.MinimapRoleCounterWindow;
+			const float stripH = maxH + padY * 2.f;
+			const float defaultX = (clipMinX + clipMaxX - totalW) * 0.5f;
+			const float defaultY = std::max(minY, clipMinY) + 8.f;
+			ImGui::SetNextWindowPos(ImVec2(
+				std::clamp(placement.Saved ? placement.X : defaultX, 0.f, std::max(0.f, display.x - totalW)),
+				std::clamp(placement.Saved ? placement.Y : defaultY, 0.f, std::max(0.f, display.y - stripH))),
+				ImGuiCond_Appearing);
+			ImGui::SetNextWindowSize(ImVec2(totalW, stripH));
+			ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(20, 22, 28, 222));
+			ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(48, 52, 66, 220));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.f);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.f, 1.f));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.f, 0.f));
+			if (ImGui::Begin(isFull ? "##full_map_role_counters" : "##minimap_role_counters", nullptr,
+				ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar |
+				ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+				ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+				(Overlay::MenuOpen() ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoInputs))) {
+				const ImVec2 pos = ImGui::GetWindowPos();
+				placement.Saved = true;
+				placement.X = pos.x;
+				placement.Y = pos.y;
 
-			dl->AddRectFilled(ImVec2(bgX0, bgY0), ImVec2(bgX1, bgY1), IM_COL32(20, 22, 28, 222), 6.f);
-			dl->AddRect(ImVec2(bgX0, bgY0), ImVec2(bgX1, bgY1), IM_COL32(48, 52, 66, 220), 6.f, 0, 1.f);
-
-			float curX = bgX0 + padX;
-			const float textY = bgY0 + padY;
-			const float dotY = bgY0 + padY + maxH * 0.5f;
-			for (int i = 0; i < entryCount; ++i) {
-				dl->AddCircleFilled(ImVec2(curX + dotR, dotY), dotR, entries[i].dotCol, 12);
-				Esp::DrawOutlinedText(dl, ImVec2(curX + dotR * 2.f + dotGap, textY),
-					entries[i].textCol, font, stripFont, entries[i].text);
-				curX += widths[i] + itemGap;
+				ImDrawList* stripDl = ImGui::GetWindowDrawList();
+				float curX = pos.x + padX;
+				const float textY = pos.y + padY;
+				const float dotY = textY + maxH * 0.5f;
+				for (int i = 0; i < entryCount; ++i) {
+					stripDl->AddCircleFilled(ImVec2(curX + dotR, dotY), dotR, entries[i].dotCol, 12);
+					Esp::DrawOutlinedText(stripDl, ImVec2(curX + dotR * 2.f + dotGap, textY),
+						entries[i].textCol, font, stripFont, entries[i].text);
+					curX += widths[i] + itemGap;
+				}
 			}
+			ImGui::End();
+			ImGui::PopStyleVar(4);
+			ImGui::PopStyleColor(2);
 		}
 	}
 
+	int hoveredDistance = 0;
+	const bool houseInput = isFull && Overlay::MenuOpen() && !ImGui::GetIO().WantCaptureMouse;
+	const auto* hoveredHouse = DrawHouseMapPins(snapshot.get(), dl, worldToMap, isFull, houseInput, hoveredDistance);
 	dl->PopClipRect();
+	static HouseMapSelection houseSelection;
+	DrawHouseMapCard(snapshot.get(), hoveredHouse, hoveredDistance, houseSelection, "House Info##game-map",
+		isFull && Overlay::MenuOpen());
 }
 
 void Shutdown()

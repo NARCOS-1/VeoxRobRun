@@ -6,8 +6,10 @@
 #include "RobRunSDK.h"
 #include "RobRunMemory.h"
 #include "Il2Cpp.h"
+#include "Inventory.h"
 #include "Memory.h"
 #include "DebugLog.h"
+#include <array>
 #include <cmath>
 #include <functional>
 #include <unordered_map>
@@ -80,6 +82,39 @@ const char* KindName(Kind kind)
     return "World";
 }
 
+const char* KeyDoorStatusText(KeyDoorStatus status)
+{
+    switch (status) {
+    case KeyDoorStatus::Locked:   return "Locked";
+    case KeyDoorStatus::Unlocked: return "Unlocked";
+    default:                     return "Unknown";
+    }
+}
+
+void State::CarryKeyDoorHistory(const State& previous)
+{
+    if (!previous.valid || previous.worldPtr != worldPtr)
+        return;
+
+    for (const auto& old : previous.keyDoors) {
+        if (old.lastSeenMs == 0)
+            continue;
+
+        auto current = std::find_if(keyDoors.begin(), keyDoors.end(),
+            [&old](const KeyDoor& door) { return door.entityId == old.entityId; });
+        if (current == keyDoors.end()) {
+            auto lastSeen = old;
+            lastSeen.status = KeyDoorStatus::Unknown;
+            lastSeen.present = false;
+            lastSeen.lockStateReplicated = false;
+            keyDoors.push_back(lastSeen);
+        } else if (current->lastSeenMs == 0 && std::string_view(current->name) == old.name) {
+            current->lastSeenMs = old.lastSeenMs;
+            current->lastSeenStatus = old.lastSeenStatus;
+        }
+    }
+}
+
 Kind ClassifyCargo(const std::string& name)
 {
     if (name.find("Bush") != std::string::npos || name.find("Datura") != std::string::npos)
@@ -129,7 +164,7 @@ std::uintptr_t ReadModelReference(std::uintptr_t model, std::uintptr_t klass, co
     return offset ? RobRunMemory::ReadPtr(model + offset) : 0;
 }
 
-bool ReadPositionCoordinate(std::uintptr_t model, std::uintptr_t klass, const char* name, float& out)
+bool ReadModelFloat(std::uintptr_t model, std::uintptr_t klass, const char* name, float& out)
 {
     Il2Cpp::Field field;
     if (!Il2Cpp::FindField(klass, name, field) || field.offset < 0x10)
@@ -146,9 +181,9 @@ bool ReadPositionCoordinate(std::uintptr_t model, std::uintptr_t klass, const ch
 bool ReadModelPosition(std::uintptr_t model, const char* x, const char* y, const char* z, Vector3& out)
 {
     const auto klass = Il2Cpp::ClassOf(model);
-    return ReadPositionCoordinate(model, klass, x, out.x) &&
-        ReadPositionCoordinate(model, klass, y, out.y) &&
-        ReadPositionCoordinate(model, klass, z, out.z) &&
+    return ReadModelFloat(model, klass, x, out.x) &&
+        ReadModelFloat(model, klass, y, out.y) &&
+        ReadModelFloat(model, klass, z, out.z) &&
         ValidPosition(out) && !out.IsZero();
 }
 
@@ -307,49 +342,82 @@ bool IsKnownItemId(const std::string& id)
     return s_ids.count(key) > 0;
 }
 
-// Func<int>: InventoryItemDescription.<>c__DisplayClass327_0 holds <>4__this at
-// +0x10 and `int basePrice` at +0x18. Check +0x18 first so we never mistake the
-// low 32 bits of the <>4__this pointer for a price.
+// InventoryItemDescription's base-price delegate captures the raw item price
+// at +0x18. Ammo definitions carry their own base price and sell multiplier.
 bool ReadFuncInt(std::uintptr_t obj, std::uintptr_t funcOffset, int& out)
 {
     if (obj <= 0x10000) return false;
     const std::uintptr_t fn = RobRunMemory::ReadPtr(obj + funcOffset);
     if (fn <= 0x10000) return false;
     const std::uintptr_t target = RobRunMemory::ReadPtr(fn + 0x20);   // delegate target, not method_ptr
-    if (target <= 0x10000) return false;
-    for (const std::uintptr_t off : { (std::uintptr_t)0x18, (std::uintptr_t)0x10 }) {
-        const int value = RobRunMemory::ReadInt32(target + off);
-        if (value > 0 && value < 100000000) { out = value; return true; }
-    }
-    return false;
+    if (!Il2Cpp::IsClass(target, "<>c__DisplayClass327_0")) return false;
+    int value = 0;
+    if (!RobRunMemory::ReadBytes(target + 0x18, &value, sizeof(value)) ||
+        value < 0 || value >= 100000000)
+        return false;
+    out = value;
+    return true;
 }
 
-// InventoryItemDescription carries BasePriceFunc (0x78) and
-// SellPriceModifierFunc (0x80 -> InventoryItemSellPriceModifier -> float
-// Modifier at +0x20). Note that SellPriceFunc (0x88) shares the same closure
-// as BasePriceFunc (holding only basePrice, not the multiplied sell price),
-// so the real sell price is round(basePrice * modifier).
+std::uintptr_t ResolveDescriptionDelegate(std::uintptr_t func, const char* directClosure,
+    const char* captureName);
+
+std::uintptr_t ReadPriceReference(std::uintptr_t object, std::uintptr_t offset,
+    const char* capture, const char* className)
+{
+    const auto fn = RobRunMemory::ReadPtr(object + offset);
+    if (fn <= 0x10000) return 0;
+    const auto target = RobRunMemory::ReadPtr(fn + 0x20);
+    if (Il2Cpp::IsClass(target, className)) return target;
+
+    const auto captured = ResolveDescriptionDelegate(fn, "<>c__DisplayClass3_0", capture);
+    if (Il2Cpp::IsClass(captured, className)) return captured;
+    const auto first = RobRunMemory::ReadPtr(target + 0x10);
+    return Il2Cpp::IsClass(first, className) ? first : 0;
+}
+
+bool ApplySellModifier(std::uintptr_t description, std::uintptr_t offset, int basePrice,
+    int& sellPrice)
+{
+    if (basePrice == 0) {
+        sellPrice = 0;
+        return true;
+    }
+    const auto modifier = ReadPriceReference(description, offset, "sellPriceModifier",
+        "InventoryItemSellPriceModifier");
+    float factor = 0.f;
+    if (!modifier ||
+        !RobRunMemory::ReadBytes(modifier + rr::InventoryItemSellPriceModifierModel::Modifier,
+            &factor, sizeof(factor)) || !std::isfinite(factor) || factor < 0.f || factor > 10.f)
+        return false;
+
+    // The game multiplies as float and rounds halfway values to the even integer.
+    sellPrice = static_cast<int>(std::nearbyint(static_cast<float>(basePrice) * factor));
+    return true;
+}
+
+bool ReadAmmoPrice(std::uintptr_t ammo, int& basePrice, int& sellPrice)
+{
+    return ammo && RobRunMemory::ReadBytes(ammo + rr::AmmoDescription::BasePrice,
+        &basePrice, sizeof(basePrice)) && basePrice >= 0 && basePrice < 100000000 &&
+        ApplySellModifier(ammo, rr::AmmoDescription::SellPriceModifierFunc, basePrice, sellPrice);
+}
+
 bool ReadItemPrices(std::uintptr_t itemDesc, int& basePrice, int& sellPrice)
 {
     basePrice = 0;
     sellPrice = 0;
     if (itemDesc <= 0x10000) return false;
-    const bool haveBase = ReadFuncInt(itemDesc, rr::InventoryItemDescriptionModel::BasePriceFunc, basePrice);
-    if (!haveBase || basePrice <= 0) return false;
-
-    const std::uintptr_t modObj = ReadFuncTarget(
-        itemDesc, rr::InventoryItemDescriptionModel::SellPriceModifierFunc);
-    if (modObj > 0x10000) {
-        const float mod = RobRunMemory::ReadFloat(
-            modObj + rr::InventoryItemSellPriceModifierModel::Modifier);
-        if (std::isfinite(mod) && mod >= 0.f && mod <= 10.f) {
-            sellPrice = static_cast<int>(std::lround(
-                static_cast<double>(basePrice) * static_cast<double>(mod)));
-            return true;
-        }
+    const auto ammo = ReadPriceReference(itemDesc, rr::InventoryItemDescriptionModel::AmmoFunc,
+        "ammo", "AmmoDescription");
+    if (ammo) {
+        if (ReadAmmoPrice(ammo, basePrice, sellPrice)) return true;
+        basePrice = 0;
+        return false;
     }
-    sellPrice = basePrice;
-    return true;
+    return ReadFuncInt(itemDesc, rr::InventoryItemDescriptionModel::BasePriceFunc, basePrice) &&
+        ApplySellModifier(itemDesc, rr::InventoryItemDescriptionModel::SellPriceModifierFunc,
+            basePrice, sellPrice);
 }
 
 struct LiveItemInfo {
@@ -359,40 +427,34 @@ struct LiveItemInfo {
 };
 
 static std::unordered_map<std::string, LiveItemInfo> g_liveItems;
+static std::unordered_map<int, InventoryItemValue> g_inventoryItemValues;
 static std::uint64_t g_livePricesLastTryMs = 0;
 
 void ResetLiveItemCache()
 {
     g_liveItems.clear();
+    g_inventoryItemValues.clear();
     g_livePricesLastTryMs = 0;
 }
 
 void EnsureLiveItemPrices()
 {
-    if (!g_liveItems.empty()) return;
+    if (!g_inventoryItemValues.empty()) return;
     const std::uint64_t now = GetTickCount64();
     if (g_livePricesLastTryMs != 0 && (now - g_livePricesLastTryMs) < 5000) return;
     g_livePricesLastTryMs = now;
 
-    const std::uintptr_t klass = Il2Cpp::FindClassByName("InventoryItemDescriptions");
-    if (klass <= 0x10000) return;
-    const std::uintptr_t statics = Il2Cpp::StaticFields(klass);
-    if (statics <= 0x10000) return;
-
-    const std::uintptr_t enumObj = RobRunMemory::ReadPtr(statics + 0x0);
-    if (enumObj <= 0x10000) return;
-    const std::uintptr_t listObj = RobRunMemory::ReadPtr(enumObj + 0x10); // ReadOnlyEnum<T>._items
-    if (listObj <= 0x10000) return;
-
-    const std::uintptr_t arr = RobRunMemory::ReadPtr(listObj + rr::List::items);
-    const std::int32_t count = RobRunMemory::ReadInt32(listObj + rr::List::count);
-    if (arr <= 0x10000 || count <= 0 || count > 4096) return;
+    std::vector<std::uintptr_t> definitions;
+    if (!RobRunInventory::ReadItemDescriptions(definitions)) return;
 
     std::unordered_map<std::string, LiveItemInfo> loaded;
-    loaded.reserve(static_cast<std::size_t>(count));
-    for (std::int32_t i = 0; i < count; ++i) {
-        const std::uintptr_t itemDesc = RobRunMemory::ReadPtr(
-            arr + rr::Array::vector + static_cast<std::uintptr_t>(i) * rr::Array::stride);
+    std::unordered_map<int, InventoryItemValue> inventoryValues;
+    loaded.reserve(definitions.size());
+    inventoryValues.reserve(definitions.size());
+    std::size_t priced = 0;
+    for (std::size_t index = 0; index < definitions.size(); ++index) {
+        // InventorySlot::get_Item uses the list position, including holes.
+        const auto itemDesc = definitions[index];
         if (itemDesc <= 0x10000) continue;
         std::string id = ReadIdentifiedId(itemDesc);
         if (id.empty()) continue;
@@ -400,13 +462,51 @@ void EnsureLiveItemPrices()
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
         int basePrice = 0, sellPrice = 0;
-        ReadItemPrices(itemDesc, basePrice, sellPrice);
+        const bool haveLivePrice = ReadItemPrices(itemDesc, basePrice, sellPrice);
         const int rarity = RobRunMemory::ReadInt32(
             itemDesc + rr::InventoryItemDescriptionModel::Rarity);
+        const bool cash = id == "cash_1";
+        std::uint8_t stackable = 0;
+        if (cash) {
+            inventoryValues[static_cast<int>(index)] = { 0, true, true };
+            ++priced;
+        } else if (RobRunMemory::ReadBytes(itemDesc + rr::InventoryItemDescription::IsStackable,
+                       &stackable, sizeof(stackable))) {
+            int bagPrice = haveLivePrice ? sellPrice : -1;
+            if (!haveLivePrice) {
+                const auto it = std::find_if(LootFilter::kItemCatalog.begin(), LootFilter::kItemCatalog.end(),
+                    [&id](const auto& def) { return def.kind == Kind::Loot && def.id == id; });
+                if (it != LootFilter::kItemCatalog.end() && it->price > 0)
+                    bagPrice = static_cast<int>(it->price);
+            }
+            InventoryItemValue value{ bagPrice, stackable != 0, false };
+            std::uint8_t hasDurability = 0;
+            if (RobRunMemory::ReadBytes(itemDesc + rr::InventoryItemDescriptionModel::HasDurability,
+                    &hasDurability, sizeof(hasDurability)) && hasDurability) {
+                if (!RobRunMemory::ReadBytes(itemDesc + rr::InventoryItemDescriptionModel::Durability,
+                        &value.durability, sizeof(value.durability)) || value.durability <= 0)
+                    value.sellPrice = -1;
+            }
+            const auto weapon = ReadPriceReference(itemDesc,
+                rr::InventoryItemDescriptionModel::WeaponFunc, "weapon", "WeaponDescription");
+            if (weapon) {
+                const auto rounds = ReadPriceReference(weapon, rr::WeaponDescription::AmmoFunc,
+                    "ammo", "AmmoDescription");
+                int baseAmmo = 0;
+                if (!ReadAmmoPrice(rounds, baseAmmo, value.loadedAmmoPrice))
+                    value.loadedAmmoPrice = -1;
+            }
+            inventoryValues[static_cast<int>(index)] = value;
+            if (bagPrice >= 0) ++priced;
+        }
         if (basePrice > 0 || sellPrice > 0 || (rarity > 0 && rarity <= 6)) {
             loaded[id] = { basePrice, sellPrice, (rarity > 0 && rarity <= 6) ? rarity : 0 };
         }
     }
+    if (priced)
+        VeoxDiag("[Bag prices] definitions=%zu indexed=%zu priced=%zu",
+            definitions.size(), inventoryValues.size(), priced);
+    g_inventoryItemValues = std::move(inventoryValues);
     if (!loaded.empty())
         g_liveItems = std::move(loaded);
 }
@@ -426,7 +526,7 @@ bool LookupLiveItemInfo(const std::string& label, LiveItemInfo& outInfo)
 }
 
 // Resolve a typed description delegate without executing it in the game.
-// Handles both direct closures (<>c__DisplayClass3_0) and indexed registry
+// Handles both named captures in direct closures and indexed registry
 // closures (<>c__DisplayClass5_0`1 capturing Enum<T> at +0x10 and index at +0x18).
 std::uintptr_t ResolveDescriptionDelegate(std::uintptr_t func, const char* directClosure,
     const char* captureName)
@@ -437,13 +537,8 @@ std::uintptr_t ResolveDescriptionDelegate(std::uintptr_t func, const char* direc
     const auto target = RobRunMemory::ReadPtr(func + delegateTarget);
     const std::string targetClass = Il2Cpp::ClassNameOf(target);
 
-    if (targetClass == directClosure) {
-        Il2Cpp::Field capture{};
-        if (!Il2Cpp::FindField(Il2Cpp::ClassOf(target), captureName, capture) ||
-            capture.offset != 0x10)
-            return 0;
-        return RobRunMemory::ReadPtr(target + capture.offset);
-    }
+    if (targetClass == directClosure)
+        return ReadModelReference(target, Il2Cpp::ClassOf(target), captureName);
     if (targetClass != "<>c__DisplayClass5_0`1") return 0;
 
     constexpr std::uintptr_t capturedEnum = 0x10;
@@ -602,6 +697,141 @@ bool ReadCollection(std::uintptr_t world, std::uintptr_t offset,
     return false;
 }
 
+KeyDoorStatus ReadKeyDoorStatus(std::uintptr_t door)
+{
+    std::uintptr_t data = 0;
+    std::uintptr_t state = 0;
+    if (!RobRunMemory::ReadBytesFresh(door + rr::LocationDoorModel::UnlockState,
+            &data, sizeof(data)) || data <= 0x10000)
+        return KeyDoorStatus::Unknown;
+
+    // The live door can expose ReferenceData through a replicated PrimitiveModel.
+    const bool wrapped = Il2Cpp::IsClass(data, "PrimitiveModel`1");
+    if (wrapped && (!RobRunMemory::ReadBytesFresh(data + rr::PrimitiveData::ModelData,
+            &data, sizeof(data)) || data <= 0x10000))
+        return KeyDoorStatus::Unknown;
+
+    auto valueOffset = wrapped ? rr::PrimitiveData::value : rr::LocationDoorModel::UnlockStateValue;
+    Il2Cpp::Field valueField;
+    if (Il2Cpp::FindField(Il2Cpp::ClassOf(data), "_value", valueField) &&
+        valueField.offset >= 0x10 && valueField.offset < 0x1000)
+        valueOffset = static_cast<std::uintptr_t>(valueField.offset);
+    if (!RobRunMemory::ReadBytesFresh(data + valueOffset, &state, sizeof(state)))
+        return KeyDoorStatus::Unknown;
+
+    const auto id = ReadIdentifiedId(state);
+    if (id == "locked") return KeyDoorStatus::Locked;
+    if (id == "unlocked") return KeyDoorStatus::Unlocked;
+    return KeyDoorStatus::Unknown;
+}
+
+std::vector<RobRunMemory::DictEntry> ReadActiveReplicationEntries(
+    std::uintptr_t battleUpdater, std::uintptr_t battleModel)
+{
+    const auto ref = [](std::uintptr_t object, const char* field) {
+        return ReadModelReference(object, Il2Cpp::ClassOf(object), field);
+    };
+    if (!Il2Cpp::IsClass(battleUpdater, "BattleUpdater") ||
+        ref(battleUpdater, "_battleModel") != battleModel)
+        return {};
+
+    const auto dataUpdater = ref(battleUpdater, "_battleDataModelUpdater");
+    const auto applyUpdater = ref(dataUpdater, "_applyDataUpdater");
+    const auto serializer = ref(applyUpdater, "_battleEntitiesSerializer");
+    if (!Il2Cpp::IsClass(serializer, "ReadBattleEntitiesSerializer"))
+        return {};
+
+    // The serializer removes this entry on leave even if the door model
+    // retains its previous lock state.
+    const auto registry = ref(serializer, "_entityReplicationDescriptions");
+    std::vector<RobRunMemory::DictEntry> entries;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (RobRunMemory::ReadDictIntFresh(registry, entries, 65536))
+            break;
+    }
+    return entries;
+}
+
+void ReadKeyDoors(std::uintptr_t world, std::uintptr_t battleUpdater, std::uintptr_t battleModel, State& out)
+{
+    using enum KeyDoorGroup;
+    struct Definition {
+        std::string_view itemId;
+        const char* name;
+        KeyDoorGroup group;
+    };
+    static constexpr Definition doors[] = {
+        { "room_key_13", "Strip Club VIP Room", Gold },
+        { "vip_key_1", "Grand Hotel Warehouse", Gold },
+        { "vip_key_2", "Police Station Locked Room", Gold },
+        { "vip_key_3", "Cottage 03 Basement", Gold },
+        { "vip_key_4", "Police Station Armory", Gold },
+        { "vip_key_5", "Bank Gold Vault", Gold },
+        { "vip_key_6", "Art Gallery Vault", Gold },
+        { "room_key_1", "Sunny Beach Gun Shop", Purple },
+        { "room_key_2", "Sunny Beach Equipment Store", Purple },
+        { "room_key_3", "Downtown Gun Shop", Purple },
+        { "room_key_4", "Downtown Equipment Store", Purple },
+        { "room_key_5", "Downtown Gas Station Left Room", Purple },
+        { "room_key_6", "Downtown Gas Station Right Room", Purple },
+        { "room_key_7", "Cottage 05 Locked Room", Purple },
+        { "room_key_8", "Downtown Pharmacy", Purple },
+        { "room_key_9", "Sunny Beach Pharmacy", Purple },
+        { "room_key_10", "Downtown Convenience Store", Purple },
+        { "room_key_11", "Sunny Beach Convenience Store", Purple },
+        { "room_key_12", "Sunny Beach Hotel 02", Purple },
+    };
+
+    std::vector<RobRunMemory::DictEntry> entries;
+    if (!ReadCollection(world, rr::WorldEntitiesModel::LocationDoors, entries, 4096))
+        return;
+
+    const auto replicated = ReadActiveReplicationEntries(battleUpdater, battleModel);
+    out.keyDoorsReadMs = GetTickCount64();
+    out.keyDoors.reserve(std::size(doors));
+    for (const auto& entry : entries) {
+        if (!Il2Cpp::IsClass(entry.value, "LocationDoorModel"))
+            continue;
+        const auto description = RobRunMemory::ReadPtr(entry.value + rr::LocationDoorModel::Description);
+        const auto descriptionClass = Il2Cpp::ClassOf(description);
+        const auto requirement = ReadModelReference(description, descriptionClass,
+            "<RequirementItemFunc>k__BackingField");
+        const auto item = ResolveDescriptionDelegate(requirement,
+            "<>c__DisplayClass50_0", "requirementItem");
+        const auto itemId = ReadIdentifiedId(item);
+        if (itemId.empty())
+            continue;
+
+        const auto* match = std::find_if(std::begin(doors), std::end(doors),
+            [&itemId](const Definition& door) { return door.itemId == itemId; });
+        if (match == std::end(doors))
+            continue;
+
+        Vector3 position{};
+        Il2Cpp::Field worldPosition;
+        if (!Il2Cpp::FindField(descriptionClass, "<WorldPosition>k__BackingField", worldPosition) ||
+            worldPosition.offset < 0x10 || worldPosition.typeCode != rr::Il2CppType::CodeValueType ||
+            !ReadInlineField(description, worldPosition.offset, position)) {
+            const auto inner = RobRunMemory::ReadPtr(entry.value + rr::LocationDoorModel::InnerDoorModel);
+            const auto positionModel = inner > 0x10000
+                ? RobRunMemory::ReadPtr(inner + rr::DoorModel::Position) : 0;
+            if (!ReadInlineField(positionModel, 0x10, position))
+                continue;
+        }
+
+        const auto status = ReadKeyDoorStatus(entry.value);
+        const bool active = std::any_of(replicated.begin(), replicated.end(),
+            [&entry](const auto& entity) { return entity.key == entry.key; });
+        const auto lastSeenStatus = active ? status : KeyDoorStatus::Unknown;
+        const auto lastSeenMs = lastSeenStatus == KeyDoorStatus::Unknown ? 0 : out.keyDoorsReadMs;
+        out.keyDoors.push_back({ entry.key, position, match->name, match->group, status,
+            lastSeenMs, lastSeenStatus, true, active });
+        if constexpr (kProbes)
+            VeoxDiag("key door: item=%s entity=%d position=(%.2f, %.2f, %.2f) status=%s",
+                itemId.c_str(), entry.key, position.x, position.y, position.z, KeyDoorStatusText(status));
+    }
+}
+
 // Structural probe for a collection field. The field can hold the dictionary
 // directly or wrap it in a reference object, so the common wrapper slots are
 // tried without copying the dictionary contents.
@@ -675,6 +905,28 @@ bool IsLootTaken(std::uintptr_t model)
     bool taken = false;
     if (Il2Cpp::ReadPrimitiveBool(wrapper, taken)) return taken;
     return false;
+}
+
+bool IsStaticBuildingCargoTaken(std::uintptr_t model)
+{
+    if (!ConfigInstance.LootFilter.FilterTakenLoot) return false;
+    const auto klass = Il2Cpp::ClassOf(model);
+    if (Il2Cpp::ClassNameOfClass(klass) != "BuildingStaticCargoModel") return false;
+
+    // The placement and its cargo description outlive the bag itself.
+    Il2Cpp::Field field{};
+    if (!Il2Cpp::FindField(klass, "_isTaken", field) || field.offset < 0x10 || field.offset >= 0x1000)
+        return false;
+    const auto address = model + static_cast<std::uintptr_t>(field.offset);
+    if (field.typeCode == rr::Il2CppType::CodeBoolean) {
+        std::uint8_t taken = 0;
+        return RobRunMemory::ReadBytes(address, &taken, sizeof(taken)) && taken == 1;
+    }
+    if (field.typeCode != rr::Il2CppType::CodeClass && field.typeCode != rr::Il2CppType::CodeGenericInstance)
+        return false;
+
+    bool taken = false;
+    return Il2Cpp::ReadPrimitiveBool(RobRunMemory::ReadPtr(address), taken) && taken;
 }
 
 
@@ -960,6 +1212,15 @@ void AddDictionaryInlineScatter(std::uintptr_t world, std::uintptr_t dictionaryO
 
 } // namespace
 
+bool FindInventoryItemValue(int itemIndex, InventoryItemValue& value)
+{
+    EnsureLiveItemPrices();
+    const auto it = g_inventoryItemValues.find(itemIndex);
+    if (it == g_inventoryItemValues.end()) return false;
+    value = it->second;
+    return true;
+}
+
 std::uintptr_t FindWorldEntities(std::uintptr_t battleModel, std::uintptr_t battleEntities)
 {
     if (battleModel <= 0x10000) return 0;
@@ -1159,7 +1420,8 @@ float ReadGrenadeEffectRadius(std::uintptr_t description)
     return std::max(damageRange, specialEffect);
 }
 
-bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out)
+bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out, bool readKeyDoors,
+    std::uintptr_t battleUpdater)
 {
     out = State{};
     if (battleModel <= 0x10000) return false;
@@ -1658,7 +1920,7 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out)
         if (ReadCollection(world, rr::WorldEntitiesModel::BuildingCargos, entries)) {
             for (const auto& e : entries) {
                 const std::uintptr_t model = e.value;
-                if (model <= 0x10000) continue;
+                if (model <= 0x10000 || IsStaticBuildingCargoTaken(model)) continue;
 
                 const std::uintptr_t desc = RobRunMemory::ReadPtr(
                     model + rr::BuildingCargoModel::Description);
@@ -2089,6 +2351,8 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out)
              readCount, (unsigned long long)world, out.entities.size(),
              out.containers, out.loots, out.vehicles, out.grenades);
 
+    if (readKeyDoors)
+        ReadKeyDoors(world, battleUpdater, battleModel, out);
     return out.valid;
 }
 
@@ -2106,51 +2370,54 @@ static std::string ReadBuildingName(std::uintptr_t descModelPtr)
     return RobRunMemory::WideToUtf8(wide);
 }
 
-static void ReadDefenseBlock(std::uintptr_t defPtr, BuildingInfo& info)
+static bool ReadPlotReference(std::uintptr_t object, std::uintptr_t offset, std::uintptr_t& value);
+
+static void ReadDefenseBlock(std::uintptr_t building, std::uintptr_t offset, BuildingInfo& info)
 {
-    if (defPtr <= 0x10000) return;
+    std::uintptr_t defPtr = 0;
+    if (!ReadPlotReference(building, offset, defPtr)) return;
+    if (!defPtr) {
+        info.defenseAvailable = true;
+        return;
+    }
     info.hasDefense = true;
-
     const std::uintptr_t raidedW = RobRunMemory::ReadPtr(defPtr + rr::DefenseBlockPublicModel::IsRaided);
-    if (raidedW > 0x10000) Il2Cpp::ReadPrimitiveBool(raidedW, info.isRaided);
-
     const std::uintptr_t emptyW = RobRunMemory::ReadPtr(defPtr + rr::DefenseBlockPublicModel::IsSlotsEmpty);
-    if (emptyW > 0x10000) Il2Cpp::ReadPrimitiveBool(emptyW, info.isFusesEmpty);
-
     const std::uintptr_t lockW = RobRunMemory::ReadPtr(defPtr + rr::DefenseBlockPublicModel::RaidLockTs);
-    if (lockW > 0x10000) Il2Cpp::ReadPrimitiveInt64(lockW, info.raidLockTs);
+    const bool raidOk = Il2Cpp::ReadPrimitiveBool(raidedW, info.isRaided);
+    const bool fusesOk = Il2Cpp::ReadPrimitiveBool(emptyW, info.isFusesEmpty);
+    const bool lockOk = Il2Cpp::ReadPrimitiveInt64(lockW, info.raidLockTs);
+    info.defenseAvailable = raidOk && fusesOk && lockOk;
 }
 
-static int CountDoors(std::uintptr_t doorsDict, int& openCount)
+static void ReadDoors(std::uintptr_t building, std::uintptr_t offset, BuildingInfo& info)
 {
-    openCount = 0;
-    if (doorsDict <= 0x10000) return 0;
+    std::uintptr_t doorsDict = 0;
+    if (!ReadPlotReference(building, offset, doorsDict)) return;
+    if (!doorsDict) {
+        info.doorsAvailable = true;
+        return;
+    }
 
     std::vector<RobRunMemory::DictEntry> doorEntries;
     if (!RobRunMemory::ReadDictInt(doorsDict, doorEntries, false))
-        return 0;
+        return;
 
-    int total = 0;
+    info.doorsAvailable = true;
     for (const auto& de : doorEntries) {
         if (de.value <= 0x10000) continue;
-        ++total;
+        ++info.doorCount;
         const std::uintptr_t doorModel = RobRunMemory::ReadPtr(
             de.value + 0x28); // BuilderDoorModel.DoorModel at 0x28
-        if (doorModel <= 0x10000) continue;
-        const std::uintptr_t stateModel = RobRunMemory::ReadPtr(
-            doorModel + rr::DoorModelOffset::State);
-        if (stateModel <= 0x10000) continue;
-        const std::uintptr_t stateW = RobRunMemory::ReadPtr(
-            stateModel + rr::DoorStateModelOffset::_state);
-        if (stateW <= 0x10000) continue;
-        // Index 2 = Closed, anything else = opened
-        const std::uintptr_t descPtr = RobRunMemory::ReadPtr(stateW + 0x18);
-        if (descPtr > 0x10000) {
-            const int idx = RobRunMemory::ReadInt32(descPtr + rr::IdentifiedBase::Index);
-            if (idx != 2) ++openCount;
-        }
+        const auto stateModel = doorModel ? RobRunMemory::ReadPtr(doorModel + rr::DoorModelOffset::State) : 0;
+        const auto stateW = stateModel ? RobRunMemory::ReadPtr(stateModel + rr::DoorStateModelOffset::_state) : 0;
+        const auto descPtr = stateW ? RobRunMemory::ReadPtr(stateW + 0x18) : 0;
+        int index = 0;
+        if (!descPtr || !RobRunMemory::ReadBytes(descPtr + rr::IdentifiedBase::Index, &index, sizeof(index)))
+            info.doorsAvailable = false;
+        else if (index != 2)
+            ++info.doorsOpen;
     }
-    return total;
 }
 
 static bool ReadPlotReference(std::uintptr_t object, std::uintptr_t offset,
@@ -2170,13 +2437,13 @@ static bool ReadPlotReferenceValue(std::uintptr_t wrapper, std::uintptr_t& value
     }
     if (name.starts_with("ReferenceData") || name.starts_with("NullablePrimitiveData"))
         return ReadPlotReference(wrapper, rr::PrimitiveData::value, value);
-    if (name.starts_with("NoReplicationPrimitiveModel"))
+    if (name.starts_with("NoReplicationPrimitiveModel") || name.starts_with("DescriptionModel"))
         return ReadPlotReference(wrapper, rr::DescriptionModelT::Value, value);
     return false;
 }
 
 static bool ReadPlotReferenceDictionary(std::uintptr_t collection,
-    std::vector<RobRunMemory::RefDictEntry>& entries)
+    std::vector<RobRunMemory::RefDictEntry>& entries, bool keepNullValues = false)
 {
     const auto klass = Il2Cpp::ClassOf(collection);
     std::string name = Il2Cpp::ClassNameOfClass(klass);
@@ -2187,7 +2454,8 @@ static bool ReadPlotReferenceDictionary(std::uintptr_t collection,
         collection = RobRunMemory::ReadPtr(collection + 0x10); // _dictionary
         name = Il2Cpp::ClassNameOf(collection);
     }
-    if (RobRunMemory::ReadDictRef(collection, entries)) return true;
+    if (name.starts_with("Dictionary") && RobRunMemory::ReadDictRef(collection, entries, true, keepNullValues))
+        return true;
 
     // A dictionary that has never held an entry can have no backing array.
     std::uintptr_t backing = 0;
@@ -2197,8 +2465,87 @@ static bool ReadPlotReferenceDictionary(std::uintptr_t collection,
         RobRunMemory::ReadBytes(collection + rr::Dict::count, &count, sizeof(count)) && count == 0;
 }
 
-static bool ReadWorkbenchSlot(std::uintptr_t slot, bool reactor, std::uintptr_t& description)
+static bool ReadHouseReference(std::uintptr_t object, const char* name, std::uintptr_t& value)
 {
+    Il2Cpp::Field field;
+    if (!Il2Cpp::FindField(Il2Cpp::ClassOf(object), name, field) || field.offset < 0x10) return false;
+    constexpr std::uint8_t arrayType = 0x1D;
+    if (field.typeCode != rr::Il2CppType::CodeClass &&
+        field.typeCode != rr::Il2CppType::CodeGenericInstance &&
+        field.typeCode != rr::Il2CppType::CodeObject && field.typeCode != arrayType) return false;
+    return ReadPlotReference(object, field.offset, value);
+}
+
+static bool ReadHouseDescription(std::uintptr_t object, const char* name, std::uintptr_t& value)
+{
+    std::uintptr_t field = 0;
+    if (!ReadHouseReference(object, name, field)) return false;
+    value = field;
+    if (!field) return true;
+    const auto type = Il2Cpp::ClassNameOf(field);
+    if (type.starts_with("PrimitiveModel") || type.starts_with("ReferenceData") ||
+        type.starts_with("NullablePrimitiveData") || type.starts_with("NoReplicationPrimitiveModel") ||
+        type.starts_with("DescriptionModel"))
+        return ReadPlotReferenceValue(field, value);
+    return !type.empty();
+}
+
+static bool ReadHousePosition(std::uintptr_t location, Vector3& position)
+{
+    Il2Cpp::Field field;
+    return Il2Cpp::FindField(Il2Cpp::ClassOf(location), "<Position>k__BackingField", field) &&
+        field.offset >= 0x10 && field.typeCode == rr::Il2CppType::CodeValueType &&
+        ReadInlineField(location, field.offset, position) && !position.IsZero();
+}
+
+static bool ReadHouseInt(std::uintptr_t object, const char* name, int& value)
+{
+    Il2Cpp::Field field;
+    if (!Il2Cpp::FindField(Il2Cpp::ClassOf(object), name, field) || field.offset < 0x10) return false;
+    if (field.typeCode == rr::Il2CppType::CodeInt32)
+        return RobRunMemory::ReadBytes(object + field.offset, &value, sizeof(value));
+    std::uintptr_t wrapper = 0;
+    return ReadHouseReference(object, name, wrapper) && Il2Cpp::ReadPrimitiveInt(wrapper, value);
+}
+
+static bool ReadHouseTimestamp(std::uintptr_t object, const char* name, std::int64_t& value)
+{
+    Il2Cpp::Field field;
+    if (!Il2Cpp::FindField(Il2Cpp::ClassOf(object), name, field) || field.offset < 0x10) return false;
+    if (field.typeCode == rr::Il2CppType::CodeInt64)
+        return RobRunMemory::ReadBytes(object + field.offset, &value, sizeof(value));
+    std::uintptr_t wrapper = 0;
+    return ReadHouseReference(object, name, wrapper) && Il2Cpp::ReadPrimitiveInt64(wrapper, value);
+}
+
+static bool ReadHouseBool(std::uintptr_t object, const char* name, bool& value)
+{
+    Il2Cpp::Field field;
+    if (!Il2Cpp::FindField(Il2Cpp::ClassOf(object), name, field) || field.offset < 0x10) return false;
+    if (field.typeCode == rr::Il2CppType::CodeBoolean) {
+        std::uint8_t raw = 0;
+        if (!RobRunMemory::ReadBytes(object + field.offset, &raw, sizeof(raw)) || raw > 1) return false;
+        value = raw != 0;
+        return true;
+    }
+    std::uintptr_t wrapper = 0;
+    return ReadHouseReference(object, name, wrapper) && Il2Cpp::ReadPrimitiveBool(wrapper, value);
+}
+
+static std::uint64_t HouseDeadline(std::int64_t end, std::int64_t battleNowMs)
+{
+    constexpr std::int64_t maxDurationMs = 30LL * 24 * 60 * 60 * 1000;
+    if (battleNowMs <= 0 || end <= battleNowMs || end - battleNowMs > maxDurationMs) return 0;
+    return GetTickCount64() + static_cast<std::uint64_t>(end - battleNowMs);
+}
+
+static bool ReadWorkbenchSlot(std::uintptr_t slot, bool reactor, std::uintptr_t& description,
+    std::uintptr_t* cargoData = nullptr)
+{
+    if (!slot) {
+        description = 0;
+        return true;
+    }
     std::uintptr_t wrapper = 0;
     if (reactor) {
         return ReadPlotReference(slot, rr::CargoProductionWorkbenchResultCargoSlotModel::Cargo, wrapper) &&
@@ -2207,6 +2554,7 @@ static bool ReadWorkbenchSlot(std::uintptr_t slot, bool reactor, std::uintptr_t&
 
     std::uintptr_t data = 0;
     if (!ReadPlotReference(slot, rr::CargoInventorySlotModel::CargoData, data)) return false;
+    if (cargoData) *cargoData = data;
     if (!data) {
         description = 0;
         return true;
@@ -2215,22 +2563,167 @@ static bool ReadWorkbenchSlot(std::uintptr_t slot, bool reactor, std::uintptr_t&
         ReadPlotReferenceValue(wrapper, description);
 }
 
-static bool AddWorkbenchCargo(std::uintptr_t description, WorkbenchInfo& workbench)
+static std::string ReadHouseSlotKey(std::uintptr_t key)
 {
-    if (!description) return true;
-    if (!Il2Cpp::IsClass(description, "CargoDescription")) return false;
+    const auto id = ReadIdentifiedId(key);
+    if (LooksLikeId(id)) return id;
+    int index = -1;
+    return key > 0x10000 && RobRunMemory::ReadBytes(key + rr::IdentifiedBase::Index, &index, sizeof(index)) && index >= 0
+        ? "#" + std::to_string(index) : std::string{};
+}
 
-    std::string id = ReadIdentifiedId(description);
-    if (!LooksLikeId(id)) return false;
-    const int nativeRarity = RobRunMemory::ReadInt32(description + rr::CargoDescriptionModel::Rare);
-    const int rarity = (nativeRarity >= 1 && nativeRarity <= 6) ? nativeRarity : 0;
-    const auto existing = std::find_if(workbench.cargo.begin(), workbench.cargo.end(),
-        [&](const WorkbenchCargo& item) { return item.id == id && item.rarity == rarity; });
-    if (existing != workbench.cargo.end())
-        ++existing->count;
-    else
-        workbench.cargo.push_back({ std::move(id), rarity, 1 });
+static bool ReadObservedCargoSlot(const RobRunMemory::RefDictEntry& entry,
+    std::uintptr_t description, std::vector<ObservedCargoSlot>& slots)
+{
+    ObservedCargoSlot slot;
+    slot.key = ReadHouseSlotKey(entry.key);
+    if (description) {
+        if (!Il2Cpp::IsClassOrDerived(description, "CargoDescription")) return false;
+        std::string id = ReadIdentifiedId(description);
+        if (!LooksLikeId(id)) return false;
+        const int rarity = RobRunMemory::ReadInt32(description + rr::CargoDescriptionModel::Rare);
+        slot.item = WorkbenchCargo{std::move(id), rarity >= 1 && rarity <= 6 ? rarity : 0, 1};
+    }
+    slots.push_back(std::move(slot));
     return true;
+}
+
+static void AggregateCargo(const std::vector<ObservedCargoSlot>& slots, std::vector<WorkbenchCargo>& cargo)
+{
+    cargo.clear();
+    for (const auto& slot : slots) {
+        if (!slot.item) continue;
+        const auto& item = *slot.item;
+        const auto found = std::find_if(cargo.begin(), cargo.end(),
+            [&](const auto& current) { return current.id == item.id && current.rarity == item.rarity; });
+        if (found == cargo.end())
+            cargo.push_back(item);
+        else
+            ++found->count;
+    }
+    std::sort(cargo.begin(), cargo.end(), [](const WorkbenchCargo& a, const WorkbenchCargo& b) {
+        return a.id == b.id ? a.rarity < b.rarity : a.id < b.id;
+    });
+}
+
+static bool ReadShelfCargo(std::uintptr_t model, FurnitureSlot& slot)
+{
+    std::uintptr_t inventory = 0;
+    if (!ReadHouseReference(model, "<CargoInventoryModel>k__BackingField", inventory)) return false;
+    std::vector<RobRunMemory::RefDictEntry> entries;
+    if (!ReadPlotReferenceDictionary(RobRunMemory::ReadPtr(inventory + rr::CargoInventoryModel::Slots), entries, true))
+        return false;
+    bool complete = true;
+    for (const auto& entry : entries) {
+        std::uintptr_t description = 0;
+        if (!ReadWorkbenchSlot(entry.value, false, description) ||
+            !ReadObservedCargoSlot(entry, description, slot.observedSlots))
+            complete = false;
+    }
+    AggregateCargo(slot.observedSlots, slot.cargo);
+    return complete;
+}
+
+static void ReadFurniture(std::uintptr_t building, std::uintptr_t allowedOffset,
+    std::uintptr_t installedOffset, bool shelving, BuildingInfo& room)
+{
+    std::uintptr_t allowedDictionary = 0, installedDictionary = 0;
+    std::vector<RobRunMemory::RefDictEntry> slots, installed;
+    const bool haveSlots = ReadPlotReference(building, allowedOffset, allowedDictionary) &&
+        ReadPlotReferenceDictionary(allowedDictionary, slots, true);
+    const bool haveInstalled = ReadPlotReference(building, installedOffset, installedDictionary) &&
+        ReadPlotReferenceDictionary(installedDictionary, installed, true);
+    room.furnitureUnavailable |= !haveSlots || !haveInstalled;
+
+    for (const auto& entry : installed) {
+        if (std::none_of(slots.begin(), slots.end(), [&](const auto& slot) { return slot.key == entry.key; }))
+            slots.push_back({ entry.hash, entry.next, entry.key, 0 });
+    }
+    std::vector<std::pair<int, RobRunMemory::RefDictEntry>> ordered;
+    ordered.reserve(slots.size());
+    for (const auto& slot : slots)
+        ordered.emplace_back(RobRunMemory::ReadInt32(slot.key + rr::IdentifiedBase::Index), slot);
+    std::stable_sort(ordered.begin(), ordered.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
+    int number = 0;
+    for (const auto& [index, entry] : ordered) {
+        if (++number > 64) {
+            room.furnitureUnavailable = true;
+            break;
+        }
+        FurnitureSlot slot{};
+        slot.shelving = shelving;
+        slot.slotKey = ReadHouseSlotKey(entry.key);
+        slot.key = std::string(shelving ? "Shelf slot " : "Storage slot ") + std::to_string(number);
+        const auto match = std::find_if(installed.begin(), installed.end(),
+            [&](const auto& item) { return item.key == entry.key; });
+        const auto model = match == installed.end() ? 0 : match->value;
+        std::uintptr_t description = 0;
+        if (entry.value) ReadPlotReferenceValue(entry.value, description);
+        slot.occupancyAvailable = haveInstalled || model || description;
+        slot.occupied = model || description;
+        if (model) {
+            std::uintptr_t location = 0;
+            if (ReadHouseDescription(model, "<DescriptionModel>k__BackingField", location) && location) {
+                std::uintptr_t modelDescription = 0;
+                if (ReadHouseDescription(location, "<Description>k__BackingField", modelDescription)) {
+                    auto modelItemId = ReadIdentifiedId(modelDescription);
+                    if (LooksLikeId(modelItemId)) slot.itemId = std::move(modelItemId);
+                }
+                slot.hasPosition = ReadHousePosition(location, slot.position);
+                ReadHouseInt(location, "<EntityId>k__BackingField", slot.entityId);
+            }
+            if (shelving) slot.contentsAvailable = ReadShelfCargo(model, slot);
+        }
+        if (slot.occupied && slot.itemId.empty()) {
+            slot.itemId = ReadIdentifiedId(description);
+            if (!LooksLikeId(slot.itemId)) slot.itemId.clear();
+        }
+        room.furniture.push_back(std::move(slot));
+    }
+}
+
+static int ReadPlantTarget(std::string_view id, bool growingBush)
+{
+    const auto prefix = growingBush ? std::string_view("bush_growing_") : std::string_view("soft_crystal_");
+    if (!id.starts_with(prefix) || id.size() != prefix.size() + 1 || id.back() < '1' || id.back() > '3')
+        return 0;
+    const auto klass = RobRunMemory::ReadPtr(Il2Cpp::Base() + rr::TypeInfo::CumulativeCargoDescriptions);
+    if (Il2Cpp::ClassNameOfClass(klass) != "CumulativeCargoDescriptions") return 0;
+    const auto statics = Il2Cpp::StaticFields(klass);
+    // Registry order verified in the shipped constructor: enum, bush 1–3, crystal 1–3.
+    const int index = (growingBush ? 1 : 4) + id.back() - '1';
+    const auto description = RobRunMemory::ReadPtr(statics + sizeof(std::uintptr_t) * index);
+    int points = 0;
+    return Il2Cpp::IsClass(description, "CumulativeCargoDescription") &&
+        ReadHouseInt(description, "<MaxPointsAmount>k__BackingField", points) && points > 0
+        ? points : 0;
+}
+
+static void ReadPlantProgress(const RobRunMemory::RefDictEntry& entry, std::uintptr_t description,
+    std::uintptr_t cargoData, WorkbenchInfo& bench)
+{
+    if (!description) return;
+    const bool bush = bench.kind == WorkbenchKind::GrowthTable;
+    std::string id = ReadIdentifiedId(description);
+    const bool growing = id.starts_with(bush ? "bush_growing_" : "soft_crystal_");
+    const bool ready = id.starts_with(bush ? "bush_mature_" : "hard_crystal_");
+    if (!growing && !ready) return;
+    PlantProgress plant;
+    RobRunMemory::ReadBytes(entry.key + rr::IdentifiedBase::Index, &plant.slot, sizeof(plant.slot));
+    plant.slotKey = bench.observedSlots.back().key;
+    plant.id = std::move(id);
+    plant.ready = ready;
+    if (growing) {
+        ++bench.processingCount;
+        plant.target = ReadPlantTarget(plant.id, bush);
+        ReadHouseInt(cargoData, "<CumulativePoints>k__BackingField", plant.points);
+        if (plant.target > 0 && plant.points >= plant.target) {
+            plant.ready = true;
+            --bench.processingCount;
+        }
+    }
+    bench.plants.push_back(std::move(plant));
 }
 
 static void ReadWorkbenchContents(std::uintptr_t model, WorkbenchInfo& workbench)
@@ -2246,20 +2739,24 @@ static void ReadWorkbenchContents(std::uintptr_t model, WorkbenchInfo& workbench
     }
 
     std::vector<RobRunMemory::RefDictEntry> entries;
-    if (!ReadPlotReferenceDictionary(slots, entries)) return;
+    if (!ReadPlotReferenceDictionary(slots, entries, true)) return;
     workbench.contentsAvailable = true;
     for (const auto& entry : entries) {
-        std::uintptr_t description = 0;
-        if (!ReadWorkbenchSlot(entry.value, reactor, description) || !AddWorkbenchCargo(description, workbench))
+        std::uintptr_t description = 0, cargoData = 0;
+        if (!ReadWorkbenchSlot(entry.value, reactor, description, &cargoData) ||
+            !ReadObservedCargoSlot(entry, description, workbench.observedSlots)) {
             workbench.contentsAvailable = false;
+            continue;
+        }
+        if (!reactor) ReadPlantProgress(entry, description, cargoData, workbench);
     }
-    std::sort(workbench.cargo.begin(), workbench.cargo.end(),
-        [](const WorkbenchCargo& a, const WorkbenchCargo& b) {
-            return a.id == b.id ? a.rarity < b.rarity : a.id < b.id;
-        });
+    AggregateCargo(workbench.observedSlots, workbench.cargo);
+    std::stable_sort(workbench.plants.begin(), workbench.plants.end(),
+        [](const auto& a, const auto& b) { return a.slot < b.slot; });
 }
 
-static void ReadRoomWorkbenches(std::uintptr_t dictionary, WorkbenchKind kind, BuildingInfo& room)
+static void ReadRoomWorkbenches(std::uintptr_t dictionary, WorkbenchKind kind, BuildingInfo& room,
+    std::int64_t battleNowMs)
 {
     std::vector<RobRunMemory::RefDictEntry> entries;
     if (!ReadPlotReferenceDictionary(dictionary, entries)) {
@@ -2279,7 +2776,9 @@ static void ReadRoomWorkbenches(std::uintptr_t dictionary, WorkbenchKind kind, B
         }
 
         WorkbenchInfo workbench{};
+        workbench.timerObservedAtMs = GetTickCount64();
         workbench.kind = kind;
+        workbench.slotKey = ReadHouseSlotKey(entry.key);
         const auto locationOffset = reactor ? rr::CargoProductionWorkbenchModel::LocationDescription :
             rr::CargoChargeWorkbenchModel::LocationDescription;
         const auto location = RobRunMemory::ReadPtr(model + locationOffset);
@@ -2294,11 +2793,100 @@ static void ReadRoomWorkbenches(std::uintptr_t dictionary, WorkbenchKind kind, B
         }
 
         ReadWorkbenchContents(model, workbench);
+        if (reactor) {
+            std::int64_t end = 0;
+            if (ReadHouseTimestamp(model, "<EndTs>k__BackingField", end))
+                workbench.readyAtMs = HouseDeadline(end, battleNowMs);
+            int outputs = 0;
+            if (ReadHouseInt(model, "<ResultCountLeft>k__BackingField", outputs) && outputs >= 0)
+                workbench.outputsLeft = outputs;
+        }
         room.workbenches.push_back(std::move(workbench));
     }
 }
 
-static void ReadRoom(std::uintptr_t outbuilding, std::uintptr_t slotValue, BuildingInfo& room)
+static void ReadCargoWorkbenches(std::uintptr_t building, const char* field, WorkbenchKind kind,
+    BuildingInfo& room, std::int64_t battleNowMs)
+{
+    std::uintptr_t benches = 0;
+    if (!ReadHouseReference(building, field, benches)) {
+        room.workbenchesUnavailable = true;
+        return;
+    }
+    if (!benches) return;
+    std::vector<RobRunMemory::RefDictEntry> entries;
+    if (!ReadPlotReferenceDictionary(benches, entries)) {
+        std::uintptr_t dictionary = 0;
+        const bool readPublic = ReadHouseReference(benches, "<Models>k__BackingField", dictionary) &&
+            ReadPlotReferenceDictionary(dictionary, entries);
+        if (!readPublic && (!ReadHouseReference(benches, "_models", dictionary) ||
+            !ReadPlotReferenceDictionary(dictionary, entries))) {
+            room.workbenchesUnavailable = true;
+            return;
+        }
+    }
+    const bool opening = kind == WorkbenchKind::CargoOpen;
+    const char* expectedClass = opening ? "CargoOpenWorkbenchModel" : "CargoExchangeWorkbenchModel";
+    const char* locationField = opening ? "<LocationCargoOpenWorkbenchDescription>k__BackingField" :
+        "<LocationCargoExchangeWorkbenchDescription>k__BackingField";
+    for (const auto& entry : entries) {
+        if (!Il2Cpp::IsClass(entry.value, expectedClass)) {
+            room.workbenchesUnavailable = true;
+            continue;
+        }
+        WorkbenchInfo workbench{};
+        workbench.timerObservedAtMs = GetTickCount64();
+        workbench.kind = kind;
+        workbench.slotKey = ReadHouseSlotKey(entry.key);
+        std::uintptr_t location = 0, ids = 0, slots = 0;
+        if (ReadHouseReference(entry.value, locationField, location)) {
+            workbench.hasPosition = ReadHousePosition(location, workbench.position);
+            if (ReadHouseReference(location, "<EntityIds>k__BackingField", ids) && ids)
+                ReadHouseInt(ids, "<ModelEntityId>k__BackingField", workbench.entityId);
+        }
+        std::vector<RobRunMemory::RefDictEntry> slotEntries;
+        if (ReadHouseReference(entry.value, "<Slots>k__BackingField", slots) &&
+            ReadPlotReferenceDictionary(slots, slotEntries, true)) {
+            workbench.contentsAvailable = true;
+            for (const auto& slot : slotEntries) {
+                std::uintptr_t data = 0, description = 0;
+                const auto expectedSlot = opening ? "CargoOpenWorkbenchSlotModel" : "CargoExchangeWorkbenchSlotModel";
+                const auto expectedData = opening ? "CargoOpenWorkbenchSlotPublicData" : "CargoExchangeWorkbenchSlotData";
+                if (!slot.value) {
+                    ReadObservedCargoSlot(slot, 0, workbench.observedSlots);
+                    continue;
+                }
+                if (!Il2Cpp::IsClass(slot.value, expectedSlot) ||
+                    !ReadPlotReference(slot.value, 0x10, data) || !Il2Cpp::IsClassOrDerived(data, expectedData)) {
+                    workbench.contentsAvailable = false;
+                    continue;
+                }
+                std::int64_t end = 0;
+                if (ReadHouseTimestamp(data, "<EndTs>k__BackingField", end)) {
+                    const auto deadline = HouseDeadline(end, battleNowMs);
+                    if (deadline) {
+                        ++workbench.processingCount;
+                        if (!workbench.readyAtMs || deadline < workbench.readyAtMs)
+                            workbench.readyAtMs = deadline;
+                    }
+                }
+                // Both slot getters read the reference wrapper at +0x20.
+                // A null wrapper is unavailable, a decoded null value is empty.
+                std::uintptr_t cargo = 0;
+                if (!ReadPlotReference(data, 0x20, cargo) ||
+                    !ReadPlotReferenceValue(cargo, description) ||
+                    !ReadObservedCargoSlot(slot, description, workbench.observedSlots)) {
+                    workbench.contentsAvailable = false;
+                }
+            }
+            AggregateCargo(workbench.observedSlots, workbench.cargo);
+        }
+        room.workbenches.push_back(std::move(workbench));
+    }
+}
+
+static void ReadRoom(std::uintptr_t outbuilding, std::uintptr_t slotValue, BuildingInfo& room,
+    std::int64_t battleNowMs)
 {
     std::uintptr_t description = 0;
     if (!ReadPlotReferenceValue(slotValue, description) ||
@@ -2313,14 +2901,240 @@ static void ReadRoom(std::uintptr_t outbuilding, std::uintptr_t slotValue, Build
     const auto chargeModel = RobRunMemory::ReadPtr(outbuilding + rr::OutbuildingModel::CargoChargeWorkbenches);
     const auto charge = chargeModel > 0x10000 ?
         RobRunMemory::ReadPtr(chargeModel + rr::CargoChargeWorkbenchesModel::Models) : 0;
-    ReadRoomWorkbenches(charge, growRoom ? WorkbenchKind::GrowthTable : WorkbenchKind::LabFreezer, room);
+    ReadRoomWorkbenches(charge, growRoom ? WorkbenchKind::GrowthTable : WorkbenchKind::LabFreezer,
+        room, battleNowMs);
     if (!growRoom) {
         const auto production = RobRunMemory::ReadPtr(outbuilding + rr::OutbuildingModel::CargoProductionWorkbenches);
-        ReadRoomWorkbenches(production, WorkbenchKind::ChemicalReactor, room);
+        ReadRoomWorkbenches(production, WorkbenchKind::ChemicalReactor, room, battleNowMs);
     }
 }
 
-bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, PlotState& out)
+static bool ReadMoneyCounters(std::uintptr_t model, MoneyTableInfo& table, float& modifier)
+{
+    std::uintptr_t upgrades = 0, slots = 0;
+    std::vector<RobRunMemory::RefDictEntry> entries;
+    if (!ReadHouseReference(model, "<UpgradesModel>k__BackingField", upgrades) ||
+        !ReadHouseReference(upgrades, "<SpeedupSlots>k__BackingField", slots) ||
+        !ReadPlotReferenceDictionary(slots, entries, true)) return false;
+    bool complete = true;
+    for (const auto& entry : entries) {
+        std::uintptr_t description = 0;
+        if (entry.value && !ReadPlotReferenceValue(entry.value, description)) {
+            complete = false;
+            continue;
+        }
+        if (!description) continue;
+        const std::string id = ReadIdentifiedId(description);
+        if (!Il2Cpp::IsClass(description, "MoneyWorkbenchSpeedupUpgradeDescription") || !LooksLikeId(id)) {
+            complete = false;
+            continue;
+        }
+        table.counters.push_back(id);
+        float speedup = 0.f;
+        if (ReadModelFloat(description, Il2Cpp::ClassOf(description),
+                "<DirtyCashPerPeriodModifier>k__BackingField", speedup) &&
+            std::isfinite(speedup) && speedup >= 0.f && speedup <= 10.f)
+            modifier += speedup;
+        else
+            complete = false;
+    }
+    std::sort(table.counters.begin(), table.counters.end());
+    return complete;
+}
+
+struct MoneyRules {
+    int base = 0;
+    int cablePenalty = 0;
+    int vipBonus = 0;
+    bool vipBonusAvailable = false;
+    std::int64_t period = 0;
+    std::vector<std::pair<int, int>> balanceBonuses;
+};
+
+static std::uintptr_t HouseStaticObject(const char* className, std::uintptr_t classSlot)
+{
+    const auto klass = RobRunMemory::ReadPtr(Il2Cpp::Base() + classSlot);
+    if (Il2Cpp::ClassNameOfClass(klass) != className) return 0;
+    const auto fields = Il2Cpp::StaticFields(klass);
+    return fields ? RobRunMemory::ReadPtr(fields) : 0;
+}
+
+static bool ReadMoneyRules(MoneyRules& rules)
+{
+    // The current shipped build's two static references, checked by class
+    // identity before using their values. All durations and rates are live.
+    const auto presets = HouseStaticObject("EnvironmentPresetsDescription", rr::TypeInfo::EnvironmentPresets);
+    const auto gameModels = HouseStaticObject("GameModels", rr::TypeInfo::GameModels);
+    if (!presets || !gameModels) return false;
+    std::uintptr_t environment = 0, preset = 0, config = 0, bonuses = 0;
+    if (!ReadHouseReference(presets, "_currentPreset", environment) ||
+        !ReadHouseReference(environment, "<MoneyWorkbenchLaundering>k__BackingField", preset) ||
+        !ReadHouseInt(preset, "<DirtyCashPerPeriodBase>k__BackingField", rules.base) ||
+        !ReadHouseTimestamp(preset, "<Period>k__BackingField", rules.period) ||
+        rules.base <= 0 || rules.period <= 0 || rules.period > 60 * 60 * 1000 ||
+        !ReadPlotReference(gameModels, 0x728, config) || !Il2Cpp::IsClass(config, "MoneyWorkbenchBonusConfig") ||
+        !ReadHouseInt(config, "<BrokenCablePenaltyPercent>k__BackingField", rules.cablePenalty) ||
+        rules.cablePenalty < 0 || rules.cablePenalty > 100 ||
+        !ReadHouseReference(config, "<BonusPerAmount>k__BackingField", bonuses) || !bonuses)
+        return false;
+
+    std::uint64_t size = 0;
+    std::array<std::uintptr_t, 32> entries{};
+    if (!RobRunMemory::ReadBytes(bonuses + rr::Array::max_length, &size, sizeof(size)) ||
+        size > entries.size() ||
+        (size && !RobRunMemory::ReadBytes(bonuses + rr::Array::vector, entries.data(), size * sizeof(entries[0]))))
+        return false;
+    int previous = -1;
+    for (std::size_t i = 0; i < size; ++i) {
+        int amount = 0, bonus = 0;
+        if (!Il2Cpp::IsClass(entries[i], "MoneyWorkbenchBonusEntry") ||
+            !ReadHouseInt(entries[i], "<Amount>k__BackingField", amount) || amount <= previous ||
+            !ReadHouseInt(entries[i], "<Bonus>k__BackingField", bonus) || bonus < 0 || bonus > 10000)
+            return false;
+        rules.balanceBonuses.emplace_back(amount, bonus);
+        previous = amount;
+    }
+    std::uintptr_t vipConfig = 0;
+    rules.vipBonusAvailable = ReadPlotReference(gameModels, 0xA88, vipConfig) &&
+        Il2Cpp::IsClass(vipConfig, "VipConfig") &&
+        ReadHouseInt(vipConfig, "<LaunderingSpeedBonusPercent>k__BackingField", rules.vipBonus) &&
+        rules.vipBonus >= 0 && rules.vipBonus <= 10000;
+    return true;
+}
+
+static std::optional<std::int64_t> LaunderTicks(std::int64_t& dirty, const MoneyRules& rules,
+    int modifier, std::int64_t tickLimit)
+{
+    std::int64_t ticks = 0;
+    while (dirty > 0 && ticks < tickLimit) {
+        const auto tier = std::upper_bound(rules.balanceBonuses.begin(), rules.balanceBonuses.end(), dirty,
+            [](std::int64_t amount, const auto& bonus) { return amount < bonus.first; });
+        const auto [threshold, bonus] = tier == rules.balanceBonuses.begin() ?
+            std::pair{0, 0} : *std::prev(tier);
+        const std::int64_t perTick = static_cast<std::int64_t>(rules.base) * (100LL + modifier + bonus) / 100;
+        if (perTick <= 0) return std::nullopt;
+        const std::int64_t tierTicks = threshold ? (dirty - threshold) / perTick + 1 :
+            (dirty + perTick - 1) / perTick;
+        const std::int64_t count = std::min(tierTicks, tickLimit - ticks);
+        dirty = std::max<std::int64_t>(0, dirty - count * perTick);
+        ticks += count;
+    }
+    return ticks;
+}
+
+static std::int64_t LaunderingEnd(const MoneyRules& rules, int dirtyCash, int modifier,
+    std::int64_t lastTick, std::int64_t vipEnd)
+{
+    std::int64_t dirty = dirtyCash;
+    const auto vipTicks = vipEnd > lastTick ? (vipEnd - lastTick) / rules.period : 0;
+    std::int64_t ticks = 0;
+    if (vipTicks) {
+        if (!rules.vipBonusAvailable) return 0;
+        const auto boosted = LaunderTicks(dirty, rules, modifier + rules.vipBonus, vipTicks);
+        if (!boosted) return 0;
+        ticks = *boosted;
+    }
+    const auto remaining = LaunderTicks(dirty, rules, modifier, INT32_MAX);
+    if (!remaining || dirty || ticks > (INT64_MAX - lastTick) / rules.period - *remaining) return 0;
+    return lastTick + (ticks + *remaining) * rules.period;
+}
+
+static std::uint64_t ReadMoneyDeadline(const MoneyRules& rules, std::uintptr_t plot, int dirtyCash,
+    float counterModifier, bool cableBroken, std::int64_t lastTick, std::int64_t now)
+{
+    std::uintptr_t clan = 0, clanData = 0, vip = 0;
+    float clanModifier = 0.f;
+    std::int64_t vipEnd = 0;
+    if (!ReadHouseReference(plot, "<ClanBonus>k__BackingField", clan) ||
+        !ReadHouseReference(clan, "_data", clanData) ||
+        !ReadModelFloat(clanData, Il2Cpp::ClassOf(clanData),
+            "<LaunderingDirtyCashPerPeriodModifier>k__BackingField", clanModifier) ||
+        !std::isfinite(clanModifier) || std::abs(clanModifier) > 10.f ||
+        !ReadHouseReference(plot, "<Vip>k__BackingField", vip) ||
+        !ReadHouseTimestamp(vip, "_endTs", vipEnd))
+        return 0;
+    const int modifier = static_cast<int>(std::nearbyint((counterModifier + clanModifier) * 100.f)) -
+        (cableBroken ? rules.cablePenalty : 0);
+    return HouseDeadline(LaunderingEnd(rules, dirtyCash, modifier, lastTick, vipEnd), now);
+}
+
+static void ReadMoneyTable(std::uintptr_t building, std::uintptr_t plot, BuildingInfo& room,
+    std::int64_t battleNowMs, const MoneyRules* rules)
+{
+    std::uintptr_t model = 0;
+    room.moneyTableAvailable = ReadPlotReference(building, rr::MainBuildingModel::MoneyWorkbench, model) &&
+        (!model || Il2Cpp::IsClass(model, "MoneyWorkbenchModel"));
+    if (!room.moneyTableAvailable || !model) return;
+    auto& table = room.moneyTable.emplace();
+    table.timerObservedAtMs = GetTickCount64();
+    std::uintptr_t location = 0, ids = 0;
+    if (ReadHouseDescription(model, "<DescriptionModel>k__BackingField", location) && location) {
+        table.hasPosition = ReadHousePosition(location, table.position);
+        if (ReadHouseReference(location, "<EntityIds>k__BackingField", ids))
+            ReadHouseInt(ids, "<ModelEntityId>k__BackingField", table.entityId);
+    }
+    std::uintptr_t data = 0;
+    if (!ReadHouseReference(model, "_data", data)) return;
+    ReadHouseInt(data, "<DirtyAmount>k__BackingField", table.dirty);
+    ReadHouseInt(data, "<CleanAmount>k__BackingField", table.clean);
+    table.activityAvailable = ReadHouseBool(data, "<IsLaunderingActive>k__BackingField", table.active);
+    float counterModifier = 0.f;
+    table.countersAvailable = ReadMoneyCounters(model, table, counterModifier);
+    bool cableBroken = false;
+    std::int64_t lastTick = 0;
+    if (!rules || table.dirty <= 0 || !table.activityAvailable || !table.active || !table.countersAvailable ||
+        !ReadHouseBool(model, "_isLaunderingCableBroken", cableBroken) ||
+        !ReadHouseTimestamp(data, "<LastTickTs>k__BackingField", lastTick) ||
+        lastTick <= 0 || lastTick > battleNowMs) return;
+    table.readyAtMs = ReadMoneyDeadline(*rules, plot, table.dirty, counterModifier,
+        cableBroken, lastTick, battleNowMs);
+}
+
+static void ReadBuildingFurniture(std::uintptr_t building, bool main, BuildingInfo& room)
+{
+    ReadFurniture(building, main ? rr::MainBuildingModel::StorageSlots : rr::OutbuildingModel::StorageSlots,
+        main ? rr::MainBuildingModel::Storages : rr::OutbuildingModel::Storages, false, room);
+    ReadFurniture(building, main ? rr::MainBuildingModel::ShelvingSlots : rr::OutbuildingModel::ShelvingSlots,
+        main ? rr::MainBuildingModel::Shelvings : rr::OutbuildingModel::Shelvings, true, room);
+}
+
+static std::optional<std::uint64_t> ReadPlotOwnerId(std::uintptr_t data, std::uintptr_t offset)
+{
+    std::uintptr_t wrapper = 0;
+    std::int64_t id = -1;
+    if (!ReadPlotReference(data, offset, wrapper) ||
+        !Il2Cpp::ReadPrimitiveInt64(wrapper, id) || id < 0) return std::nullopt;
+    return static_cast<std::uint64_t>(id);
+}
+
+static void ReadPlotOwner(std::uintptr_t model, std::uintptr_t slot, PlotInfo& plot)
+{
+    if (Il2Cpp::IsClass(slot, "PlotSlotModel")) {
+        const auto common = RobRunMemory::ReadPtr(slot + rr::PlotSlotModel::_commonPartData);
+        if (Il2Cpp::IsClass(common, "SettlementPlotCommonPartData")) {
+            plot.ownerPublicId = ReadPlotOwnerId(common, rr::SettlementPlotCommonPartData::OwnerPublicId);
+            if (plot.ownerPublicId) {
+                if (*plot.ownerPublicId > 0) {
+                    const auto nickname = RobRunMemory::ReadPtr(common + rr::SettlementPlotCommonPartData::OwnerNickname);
+                    std::wstring name;
+                    if (RobRunMemory::ReadWrapperString(nickname, name)) {
+                        const auto confirmed = ReadPlotOwnerId(common, rr::SettlementPlotCommonPartData::OwnerPublicId);
+                        if (confirmed == plot.ownerPublicId)
+                            plot.ownerName = RobRunMemory::WideToUtf8(name);
+                        else
+                            plot.ownerPublicId = confirmed;
+                    }
+                }
+                return;
+            }
+        }
+    }
+    const auto plotData = RobRunMemory::ReadPtr(model + rr::PlotModel::_data);
+    plot.ownerPublicId = ReadPlotOwnerId(plotData, rr::PlotData::OwnerPublicId);
+}
+
+bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, PlotState& out,
+    int webWorkbenchRange, std::int64_t battleNowMs)
 {
     out = PlotState{};
     if (battleEntities <= 0x10000) return false;
@@ -2330,13 +3144,30 @@ bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, Plot
     if (plotsDict <= 0x10000) return false;
 
     std::vector<RobRunMemory::DictEntry> plotEntries;
-    if (!RobRunMemory::ReadDictInt(plotsDict, plotEntries, false) || plotEntries.empty())
+    if (!RobRunMemory::ReadDictInt(plotsDict, plotEntries, false))
         return false;
 
+    std::unordered_map<std::uintptr_t, std::uintptr_t> settlementSlots;
+    std::uintptr_t settlement = 0, slots = 0;
+    std::vector<RobRunMemory::RefDictEntry> slotEntries;
+    if (!plotEntries.empty() &&
+        ReadHouseReference(battleEntities, "_settlementModel", settlement) &&
+        Il2Cpp::IsClass(settlement, "SettlementModel") &&
+        ReadHouseReference(settlement, "<Slots>k__BackingField", slots) &&
+        ReadPlotReferenceDictionary(slots, slotEntries)) {
+        for (const auto& slot : slotEntries)
+            settlementSlots.emplace(slot.key, slot.value);
+    }
+
     const auto& config = ConfigInstance.World;
-    const bool canReadWorkbenches = config.Enabled && config.HouseEsp &&
-        ValidPosition(localPosition) && !localPosition.IsZero();
-    const float houseRange = static_cast<float>(config.HouseMaxDistance);
+    const int desktopRange = config.Enabled && config.HouseEsp ? config.HouseMaxDistance : 0;
+    const int globalRange = ConfigInstance.LootFilter.GlobalMaxDistance;
+    int houseRange = std::max(desktopRange, webWorkbenchRange);
+    if (globalRange > 0)
+        houseRange = std::min(houseRange, globalRange);
+    const bool canReadWorkbenches = houseRange > 0 && ValidPosition(localPosition) && !localPosition.IsZero();
+    MoneyRules moneyRules;
+    bool checkedMoneyRules = false, haveMoneyRules = false;
     for (const auto& pe : plotEntries) {
         const std::uintptr_t pm = pe.value;
         if (pm <= 0x10000) continue;
@@ -2350,81 +3181,91 @@ bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, Plot
         if (!RobRunMemory::ReadVector3(plotDesc + rr::PlotDescription::Position, plot.position))
             continue;
         if (!ValidPosition(plot.position)) continue;
+        plot.workbenchesScanned = canReadWorkbenches &&
+            Distance(localPosition, plot.position) <= static_cast<float>(houseRange);
 
         // Slot index: PlotSlotDescription at PM + 0x20 → Index at +0x18
         const std::uintptr_t slotDesc = RobRunMemory::ReadPtr(pm + rr::PlotModel::PlotSlotDescription);
         if (slotDesc > 0x10000)
             plot.slotIndex = RobRunMemory::ReadInt32(slotDesc + rr::IdentifiedBase::Index);
 
-        // Owner: PlotData at PM + 0x10 → OwnerPublicId wrapper at +0x28
-        const std::uintptr_t plotData = RobRunMemory::ReadPtr(pm + rr::PlotModel::_data);
-        std::uint64_t ownerPubId = 0;
-        if (plotData > 0x10000) {
-            const std::uintptr_t pubIdW = RobRunMemory::ReadPtr(plotData + rr::PlotData::OwnerPublicId);
-            if (pubIdW > 0x10000)
-                Il2Cpp::ReadPrimitiveInt64(pubIdW, reinterpret_cast<std::int64_t&>(ownerPubId));
-        }
-        if (ownerPubId > 0)
-            plot.ownerName = std::to_string(ownerPubId);
+        const auto settlementSlot = settlementSlots.find(slotDesc);
+        ReadPlotOwner(pm, settlementSlot == settlementSlots.end() ? 0 : settlementSlot->second, plot);
 
         // --- Main building ---
-        const std::uintptr_t mainBld = RobRunMemory::ReadPtr(pm + rr::PlotModel::MainBuilding);
+        std::uintptr_t mainBld = 0;
+        plot.mainBuildingAvailable = ReadPlotReference(pm, rr::PlotModel::MainBuilding, mainBld);
         if (mainBld > 0x10000) {
             plot.mainBuilding.name = ReadBuildingName(
                 RobRunMemory::ReadPtr(mainBld + rr::MainBuildingModel::DescriptionModel));
             if (plot.mainBuilding.name.empty()) plot.mainBuilding.name = "House";
 
-            ReadDefenseBlock(
-                RobRunMemory::ReadPtr(mainBld + rr::MainBuildingModel::DefenseBlockPublicModel),
-                plot.mainBuilding);
+            ReadDefenseBlock(mainBld, rr::MainBuildingModel::DefenseBlockPublicModel, plot.mainBuilding);
 
-            const std::uintptr_t doorsD = RobRunMemory::ReadPtr(mainBld + rr::MainBuildingModel::Doors);
-            plot.mainBuilding.doorCount = CountDoors(doorsD, plot.mainBuilding.doorsOpen);
+            ReadDoors(mainBld, rr::MainBuildingModel::Doors, plot.mainBuilding);
+            if (plot.workbenchesScanned) {
+                ReadBuildingFurniture(mainBld, true, plot.mainBuilding);
+                if (!checkedMoneyRules && battleNowMs > 0) {
+                    haveMoneyRules = ReadMoneyRules(moneyRules);
+                    checkedMoneyRules = true;
+                }
+                ReadMoneyTable(mainBld, pm, plot.mainBuilding, battleNowMs, haveMoneyRules ? &moneyRules : nullptr);
+                ReadCargoWorkbenches(mainBld, "<CargoOpenWorkbenchesModel>k__BackingField",
+                    WorkbenchKind::CargoOpen, plot.mainBuilding, battleNowMs);
+                ReadCargoWorkbenches(mainBld, "<CargoExchangeWorkbenchesModel>k__BackingField",
+                    WorkbenchKind::CargoExchange, plot.mainBuilding, battleNowMs);
+            }
         }
 
         // --- Compound wall ---
-        const std::uintptr_t wallBld = RobRunMemory::ReadPtr(pm + rr::PlotModel::CompoundWall);
+        std::uintptr_t wallBld = 0;
+        plot.compoundWallAvailable = ReadPlotReference(pm, rr::PlotModel::CompoundWall, wallBld);
         if (wallBld > 0x10000) {
             plot.compoundWall.name = ReadBuildingName(
                 RobRunMemory::ReadPtr(wallBld + rr::CompoundWallModel::DescriptionModel));
             if (plot.compoundWall.name.empty()) plot.compoundWall.name = "Wall";
 
-            ReadDefenseBlock(
-                RobRunMemory::ReadPtr(wallBld + rr::CompoundWallModel::DefenseBlockPublicModel),
-                plot.compoundWall);
+            ReadDefenseBlock(wallBld, rr::CompoundWallModel::DefenseBlockPublicModel, plot.compoundWall);
 
-            const std::uintptr_t doorsD = RobRunMemory::ReadPtr(wallBld + rr::CompoundWallModel::Doors);
-            plot.compoundWall.doorCount = CountDoors(doorsD, plot.compoundWall.doorsOpen);
+            ReadDoors(wallBld, rr::CompoundWallModel::Doors, plot.compoundWall);
         }
 
         // --- Outbuildings ---
-        const std::uintptr_t outDict = RobRunMemory::ReadPtr(pm + rr::PlotModel::Outbuildings);
+        std::uintptr_t outDict = 0;
+        plot.outbuildingsAvailable = ReadPlotReference(pm, rr::PlotModel::Outbuildings, outDict);
         if (outDict > 0x10000) {
             std::vector<RobRunMemory::RefDictEntry> outEntries;
-            if (ReadPlotReferenceDictionary(outDict, outEntries) && !outEntries.empty()) {
+            const bool readOutbuildings = ReadPlotReferenceDictionary(outDict, outEntries);
+            plot.outbuildingsAvailable = readOutbuildings;
+            if (!readOutbuildings && plot.workbenchesScanned)
+                plot.workbenchesUnavailable = true;
+            if (readOutbuildings && !outEntries.empty()) {
                 std::vector<RobRunMemory::RefDictEntry> roomSlots;
-                if (canReadWorkbenches && Distance(localPosition, plot.position) <= houseRange) {
+                if (plot.workbenchesScanned) {
                     const auto slots = RobRunMemory::ReadPtr(pm + rr::PlotModel::OutbuildingSlots);
-                    ReadPlotReferenceDictionary(slots, roomSlots);
+                    plot.workbenchesUnavailable = !ReadPlotReferenceDictionary(slots, roomSlots);
                 }
                 for (const auto& oe : outEntries) {
                     if (oe.value <= 0x10000) continue;
                     BuildingInfo ob{};
+                    ob.slotKey = ReadHouseSlotKey(oe.key);
                     ob.name = ReadBuildingName(
                         RobRunMemory::ReadPtr(oe.value + rr::OutbuildingModel::DescriptionModel));
                     if (ob.name.empty()) ob.name = "Outbuilding";
 
-                    ReadDefenseBlock(
-                        RobRunMemory::ReadPtr(oe.value + rr::OutbuildingModel::DefenseBlockPublicModel),
-                        ob);
-
-                    const std::uintptr_t doorsD = RobRunMemory::ReadPtr(
-                        oe.value + rr::OutbuildingModel::Doors);
-                    ob.doorCount = CountDoors(doorsD, ob.doorsOpen);
+                    ReadDefenseBlock(oe.value, rr::OutbuildingModel::DefenseBlockPublicModel, ob);
+                    ReadDoors(oe.value, rr::OutbuildingModel::Doors, ob);
 
                     const auto slot = std::find_if(roomSlots.cbegin(), roomSlots.cend(),
                         [&](const auto& entry) { return entry.key == oe.key; });
-                    if (slot != roomSlots.cend()) ReadRoom(oe.value, slot->value, ob);
+                    if (slot != roomSlots.cend()) ReadRoom(oe.value, slot->value, ob, battleNowMs);
+                    if (plot.workbenchesScanned) {
+                        ReadBuildingFurniture(oe.value, false, ob);
+                        ReadCargoWorkbenches(oe.value, "<CargoOpenWorkbenchesModel>k__BackingField",
+                            WorkbenchKind::CargoOpen, ob, battleNowMs);
+                        ReadCargoWorkbenches(oe.value, "<CargoExchangeWorkbenchesModel>k__BackingField",
+                            WorkbenchKind::CargoExchange, ob, battleNowMs);
+                    }
 
                     plot.outbuildings.push_back(std::move(ob));
                     if (plot.outbuildings.size() >= 16) break;
@@ -2437,7 +3278,168 @@ bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, Plot
     }
 
     out.valid = !out.plots.empty();
-    return out.valid;
+    return true;
+}
+
+static bool RememberCargo(std::vector<ObservedCargoSlot>& live, const std::vector<ObservedCargoSlot>& previous,
+    std::vector<WorkbenchCargo>& cargo)
+{
+    if (std::any_of(live.begin(), live.end(), [](const auto& slot) { return slot.key.empty(); })) return false;
+    bool restored = false;
+    for (const auto& slot : previous) {
+        if (slot.key.empty() || !slot.item) continue;
+        if (std::any_of(live.begin(), live.end(), [&](const auto& current) { return current.key == slot.key; }))
+            continue;
+        live.push_back(slot);
+        restored = true;
+    }
+    if (restored) AggregateCargo(live, cargo);
+    return restored;
+}
+
+static bool RememberBuilding(BuildingInfo& live, const BuildingInfo& previous)
+{
+    if (live.name.empty() || previous.name.empty() || live.name != previous.name) return false;
+    bool restored = false;
+    if (!live.defenseAvailable && previous.defenseAvailable) {
+        live.defenseAvailable = true;
+        live.hasDefense = previous.hasDefense;
+        live.isRaided = previous.isRaided;
+        live.isFusesEmpty = previous.isFusesEmpty;
+        live.raidLockTs = previous.raidLockTs;
+        restored = true;
+    }
+    if (!live.doorsAvailable && previous.doorsAvailable) {
+        live.doorsAvailable = true;
+        live.doorCount = previous.doorCount;
+        live.doorsOpen = previous.doorsOpen;
+        restored = true;
+    }
+    if (!live.moneyTableAvailable && previous.moneyTable) {
+        live.moneyTable = previous.moneyTable;
+        restored = true;
+    } else if (live.moneyTable && previous.moneyTable) {
+        auto& table = *live.moneyTable;
+        const auto& old = *previous.moneyTable;
+        if (table.clean < 0 && old.clean >= 0) { table.clean = old.clean; restored = true; }
+        if (table.dirty < 0 && old.dirty >= 0) {
+            table.dirty = old.dirty;
+            if (!table.activityAvailable && old.activityAvailable) {
+                table.activityAvailable = true;
+                table.active = old.active;
+            }
+            table.readyAtMs = old.readyAtMs;
+            table.timerObservedAtMs = old.timerObservedAtMs;
+            restored = true;
+        }
+        if (!table.countersAvailable && old.countersAvailable) {
+            table.counters = old.counters;
+            table.countersAvailable = true;
+            restored = true;
+        }
+    }
+    for (const auto& old : previous.furniture) {
+        const auto slot = std::find_if(live.furniture.begin(), live.furniture.end(),
+            [&](const auto& current) {
+                return current.shelving == old.shelving && !old.slotKey.empty() && current.slotKey == old.slotKey;
+            });
+        if (slot == live.furniture.end()) {
+            if (live.furnitureUnavailable && old.occupancyAvailable) {
+                live.furniture.push_back(old);
+                restored = true;
+            }
+        } else if (!slot->occupancyAvailable && old.occupancyAvailable) {
+            *slot = old;
+            restored = true;
+        } else if (slot->occupied && old.occupied) {
+            if (slot->itemId.empty() && !old.itemId.empty()) {
+                slot->itemId = old.itemId;
+                restored = true;
+            }
+            if (slot->itemId == old.itemId && !slot->contentsAvailable)
+                restored |= RememberCargo(slot->observedSlots, old.observedSlots, slot->cargo);
+        }
+    }
+    for (const auto& old : previous.workbenches) {
+        const auto bench = std::find_if(live.workbenches.begin(), live.workbenches.end(), [&](const auto& current) {
+            if (current.kind != old.kind) return false;
+            if (current.entityId >= 0 && old.entityId >= 0) return current.entityId == old.entityId;
+            if (!old.slotKey.empty() && !current.slotKey.empty()) return old.slotKey == current.slotKey;
+            return current.hasPosition && old.hasPosition && Distance(current.position, old.position) < 0.15f;
+        });
+        if (bench == live.workbenches.end()) {
+            if (live.workbenchesUnavailable) {
+                live.workbenches.push_back(old);
+                restored = true;
+            }
+        } else if (!bench->contentsAvailable) {
+            for (const auto& plant : old.plants) {
+                if (plant.slotKey.empty() || std::any_of(bench->observedSlots.begin(), bench->observedSlots.end(),
+                    [&](const auto& slot) { return slot.key.empty() || slot.key == plant.slotKey; }))
+                    continue;
+                bench->plants.push_back(plant);
+                restored = true;
+            }
+            restored |= RememberCargo(bench->observedSlots, old.observedSlots, bench->cargo);
+        }
+    }
+    return restored;
+}
+
+void PlotState::Remember(const PlotState& live, std::uint64_t nowMs)
+{
+    for (auto& plot : plots) plot.lastSeen = true;
+    for (const auto& current : live.plots) {
+        if (!current.workbenchesScanned) continue;
+        const auto found = std::find_if(plots.begin(), plots.end(),
+            [&](const auto& cached) { return cached.plotId == current.plotId; });
+        PlotInfo updated = current;
+        updated.observedAtMs = nowMs;
+        if (found == plots.end()) {
+            if (plots.size() < 256) plots.push_back(std::move(updated));
+            continue;
+        }
+        const auto& previous = *found;
+        const bool replaced = (updated.ownerPublicId && updated.ownerPublicId != previous.ownerPublicId) ||
+            updated.slotIndex != previous.slotIndex ||
+            Distance(updated.position, previous.position) > 5.f;
+        if (!replaced) {
+            if (!updated.ownerPublicId && previous.ownerPublicId) {
+                updated.ownerPublicId = previous.ownerPublicId;
+                updated.lastSeen = true;
+            }
+            if (updated.ownerPublicId == previous.ownerPublicId && updated.ownerName.empty() && !previous.ownerName.empty()) {
+                updated.ownerName = previous.ownerName;
+                updated.lastSeen = true;
+            }
+            if (!updated.mainBuildingAvailable && !previous.mainBuilding.name.empty()) {
+                updated.mainBuilding = previous.mainBuilding;
+                updated.lastSeen = true;
+            } else {
+                updated.lastSeen |= RememberBuilding(updated.mainBuilding, previous.mainBuilding);
+            }
+            if (!updated.compoundWallAvailable && !previous.compoundWall.name.empty()) {
+                updated.compoundWall = previous.compoundWall;
+                updated.lastSeen = true;
+            } else {
+                updated.lastSeen |= RememberBuilding(updated.compoundWall, previous.compoundWall);
+            }
+            for (const auto& old : previous.outbuildings) {
+                const auto room = std::find_if(updated.outbuildings.begin(), updated.outbuildings.end(),
+                    [&](const auto& building) { return !old.slotKey.empty() && old.slotKey == building.slotKey; });
+                if (room != updated.outbuildings.end()) {
+                    if (room->name == "Outbuilding" && old.isWorkbenchRoom) room->name = old.name;
+                    updated.lastSeen |= RememberBuilding(*room, old);
+                } else if (!updated.outbuildingsAvailable) {
+                    updated.outbuildings.push_back(old);
+                    updated.lastSeen = true;
+                }
+            }
+            if (updated.lastSeen) updated.observedAtMs = previous.observedAtMs;
+        }
+        *found = std::move(updated);
+    }
+    valid = !plots.empty();
 }
 
 std::vector<ProbeResult> ProbeMoneyModels(std::uintptr_t worldPtr)

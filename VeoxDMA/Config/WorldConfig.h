@@ -30,6 +30,8 @@ public:
 	bool InstantLoot = false;
 	bool InstantUnlock = false;
 	bool UnrevealedLootLabels = false;
+	bool GoldKeyDoors = false;
+	bool PurpleKeyDoors = false;
 
 	// Per-collection toggles for the new metadata dump. The group flags above
 	// stay as master switches: turning "Containers" off hides every container
@@ -66,6 +68,7 @@ public:
 	bool HouseEsp = true;
 	bool ShowWorkbenchLabels = true;
 	bool ShowWorkbenchContents = true;
+	bool ShowShelfContents3D = false;
 	int HouseMaxDistance = 300;
 
 	D2D1::ColorF ContainerColour = Colour(255, 190, 80);
@@ -142,6 +145,7 @@ public:
 		j[ConfigName][LIT("LegacyValuables")] = LegacyValuables;
 		j[ConfigName][LIT("ShowWorkbenchLabels")] = ShowWorkbenchLabels;
 		j[ConfigName][LIT("ShowWorkbenchContents")] = ShowWorkbenchContents;
+		j[ConfigName][LIT("ShowShelfContents3D")] = ShowShelfContents3D;
 		j[ConfigName][LIT("Containers")] = Containers;
 		j[ConfigName][LIT("Loot")] = Loot;
 		j[ConfigName][LIT("Vehicles")] = Vehicles;
@@ -154,6 +158,8 @@ public:
 		j[ConfigName][LIT("MinValueFilter")] = MinValueFilter;
 		j[ConfigName][LIT("InstantLoot")] = InstantLoot;
 		j[ConfigName][LIT("UnrevealedLootLabels")] = UnrevealedLootLabels;
+		j[ConfigName][LIT("GoldKeyDoors")] = GoldKeyDoors;
+		j[ConfigName][LIT("PurpleKeyDoors")] = PurpleKeyDoors;
 		j[ConfigName][LIT("InstantUnlock")] = InstantUnlock;
 
 		ToJsonBool(&j, LIT("LootNodes"), LootNodes);
@@ -234,6 +240,9 @@ public:
 		LegacyValuables = settings.value(LIT("LegacyValuables"), true);
 		ShowWorkbenchLabels = settings.value(LIT("ShowWorkbenchLabels"), true);
 		ShowWorkbenchContents = settings.value(LIT("ShowWorkbenchContents"), true);
+		ShowShelfContents3D = settings.value(LIT("ShowShelfContents3D"), false);
+		GoldKeyDoors = settings.value(LIT("GoldKeyDoors"), false);
+		PurpleKeyDoors = settings.value(LIT("PurpleKeyDoors"), false);
 		Containers = settings.value(LIT("Containers"), true);
 		Loot = settings.value(LIT("Loot"), true);
 		Grenades = settings.value(LIT("Grenades"), true);

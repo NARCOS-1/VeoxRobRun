@@ -61,7 +61,8 @@ bool DictHeaderMatches(const DictHeader& before, const DictHeader& after,
 
 template <typename T>
 bool ReadDictOnce(std::uintptr_t dictionary, std::vector<T>& out,
-    bool requireStable, bool fresh = false, std::int32_t freshMaxCount = 0)
+    bool requireStable, bool fresh = false, std::int32_t freshMaxCount = 0,
+    bool keepNullValues = false)
 {
     out.clear();
     DictHeader header;
@@ -106,7 +107,7 @@ bool ReadDictOnce(std::uintptr_t dictionary, std::vector<T>& out,
     for (const auto& entry : snapshot) {
         if (entry.next < rr::Dict::entry_allocated_min) continue;
         if (entry.hash < 0) continue;
-        if (!entry.value) continue;
+        if (!entry.value && !keepNullValues) continue;
         out.push_back(entry);
     }
     return true;
@@ -325,14 +326,13 @@ bool ReadDictIntFresh(std::uintptr_t dictionary, std::vector<DictEntry>& out,
 }
 
 bool ReadDictRef(std::uintptr_t dictionary, std::vector<RefDictEntry>& out,
-    bool requireStable)
+    bool requireStable, bool keepNullValues)
 {
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (ReadDictOnce(dictionary, out, requireStable, false)) {
-            // Reference dictionaries may legitimately hold a null value.
+        if (ReadDictOnce(dictionary, out, requireStable, false, 0, keepNullValues)) {
             out.erase(std::remove_if(out.begin(), out.end(),
                 [](const RefDictEntry& entry) {
-                    return !entry.key || !entry.value;
+                    return !entry.key;
                 }), out.end());
             return true;
         }
@@ -341,8 +341,15 @@ bool ReadDictRef(std::uintptr_t dictionary, std::vector<RefDictEntry>& out,
     return false;
 }
 
+bool ReadDictRefFresh(std::uintptr_t dictionary, std::vector<RefDictEntry>& out,
+    std::int32_t maxCount, bool keepNullValues)
+{
+    return maxCount > 0 &&
+        ReadDictOnce(dictionary, out, true, true, maxCount, keepNullValues);
+}
+
 static bool ReadListSnapshot(std::uintptr_t list, std::vector<std::uintptr_t>& out,
-    std::int32_t maxCount, bool requireStable, bool fresh)
+    std::int32_t maxCount, bool requireStable, bool fresh, std::uint32_t* version = nullptr)
 {
     out.clear();
     if (list <= 0x10000) return false;
@@ -382,6 +389,7 @@ static bool ReadListSnapshot(std::uintptr_t list, std::vector<std::uintptr_t>& o
         }
 
         out = std::move(snapshot);
+        if (version) *version = static_cast<std::uint32_t>(header.version);
         return true;
     }
     out.clear();
@@ -393,9 +401,10 @@ bool ReadList(std::uintptr_t list, std::vector<std::uintptr_t>& out, bool requir
     return ReadListSnapshot(list, out, 65536, requireStable, false);
 }
 
-bool ReadListFresh(std::uintptr_t list, std::vector<std::uintptr_t>& out, std::int32_t maxCount)
+bool ReadListFresh(std::uintptr_t list, std::vector<std::uintptr_t>& out,
+    std::int32_t maxCount, std::uint32_t* version)
 {
-    return ReadListSnapshot(list, out, maxCount, true, true);
+    return ReadListSnapshot(list, out, maxCount, true, true, version);
 }
 
 } // namespace RobRunMemory

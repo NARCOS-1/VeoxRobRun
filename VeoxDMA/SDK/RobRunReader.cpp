@@ -3,6 +3,7 @@
 
 extern void RequestReattach();
 #include "RobRunMemory.h"
+#include "KillHistory.h"
 #include "Il2Cpp.h"
 #include "Memory.h"
 #include "CameraFinder.h"
@@ -13,6 +14,7 @@ extern void RequestReattach();
 #include "DebugLog.h"
 #include "Misc/Diag.h"
 #include "Overlay.h"
+#include "Esp/WebRadar.h"
 #include <atomic>
 #include <algorithm>
 #include <array>
@@ -36,6 +38,8 @@ extern void RequestReattach();
 
 namespace RobRunReader {
 
+static std::int64_t ReadBattleNowMs(std::uintptr_t battleEntities, bool allowWallClock = true);
+
 static std::uintptr_t gaBase = 0;
 static std::uintptr_t upBase = 0;
 
@@ -48,6 +52,9 @@ static std::uintptr_t cachedLookDirectionModel = 0;
 static std::uintptr_t cachedLookDirDirect = 0;
 static std::uintptr_t cachedPlayerRotationInput = 0;
 static std::uintptr_t cachedUpdater = 0;
+static std::atomic<std::uintptr_t> g_battleUpdater{ 0 };
+static std::uintptr_t g_publicIdBattle = 0;
+static std::uint64_t g_localPublicId = 0;
 
 // Scene/session identity. Every root change (level transition, new match)
 // bumps the generation so memory aim can stop writing until the new objects
@@ -74,7 +81,15 @@ struct PartyMemberIds {
 static PartyMemberIds g_party;
 static std::uint64_t g_partyStamp = 0;
 
-static std::unordered_map<std::int32_t, std::uintptr_t> cachedSlots;
+struct SlotIdentity {
+    std::wstring nickname;
+    std::wstring clanTag;
+    std::string nicknameUtf8;
+    std::string clanTagUtf8;
+    std::uint64_t publicId = 0;
+};
+static std::unordered_map<std::int32_t, SlotIdentity> cachedSlots;
+static std::unordered_map<std::uint64_t, std::string> g_publicIdToNick;
 static std::uint64_t slotRefreshStamp = 0;
 // Worker-owned view cache. Threading contract: only the read worker writes
 // cachedViews; the render thread consumes the published Snapshot instead of
@@ -90,16 +105,6 @@ static std::uint64_t fullResolveStamp = 0;
 static std::string cachedLocationId;
 static std::mutex locationMutex;
 static std::uint64_t locationStamp = 0;
-
-// Caches for immutable entity identity, role and weapon descriptions
-struct SlotIdentityCache {
-    std::wstring nickname;
-    std::wstring clanTag;
-    std::uint64_t publicId = 0;
-    bool valid = false;
-};
-static std::unordered_map<std::uintptr_t, SlotIdentityCache> g_slotIdentityCache;
-static std::unordered_map<std::uint64_t, std::string> g_publicIdToNick;
 
 struct RoleCacheEntry {
     int roleId = 0;
@@ -235,17 +240,13 @@ static void MarkSessionChanged()
          (unsigned long long)cachedLocalCharacter,
          (unsigned long long)cachedGame);
     sessionChangedMs = GetTickCount64();
-    cachedSlots.clear();
     cachedViews.clear();
     cachedViewOwner.clear();
     viewOwnerMisses.clear();
     ClearEntityCaches();
-    g_slotIdentityCache.clear();
-    g_publicIdToNick.clear();
     g_roleCache.clear();
     g_weaponDescCache.clear();
     viewsRefreshed = false;
-    slotRefreshStamp = 0;
     viewRefreshStamp = 0;
     cameraResolveStamp = 0;
     localChainStamp = 0;
@@ -298,6 +299,8 @@ static std::shared_ptr<const RobRunInventory::State> g_inventoryState =
     std::make_shared<RobRunInventory::State>();
 static std::shared_ptr<const RobRunWorld::PlotState> g_plotState =
     std::make_shared<RobRunWorld::PlotState>();
+static std::shared_ptr<const RobRunWorld::PlotState> g_radarPlotState;
+static std::uint64_t g_radarPlotGeneration = 0;
 static std::uint64_t worldRefreshStamp = 0;
 static std::uint64_t inventoryRefreshStamp = 0;
 static RobRunCamera::CameraState cameraState;
@@ -329,7 +332,9 @@ static std::uint32_t poseScatterOkAcc = 0;
 static std::uint32_t poseScatterFailAcc = 0;
 static std::uint32_t poseFreshOkAcc = 0;
 static std::atomic<bool> readCatalog{ false };
+static std::atomic<RobRunWorld::KeyDoorVisibility> g_keyDoorVisibility{};
 static int updateCounter = 0;
+static int fingerprintFailures = 0;
 static int gameRetryCountdown = 0;
 static int updaterRetryCountdown = 0;
 static int battleEntitiesRetryCountdown = 0;
@@ -353,10 +358,10 @@ static bool RestoreDefaultCrosshair();
 enum class AimKnockEvidence { None, PhaseOnly, Timed };
 
 struct DetailCacheEntry {
+    std::uintptr_t entityModel = 0;
     std::uintptr_t characterModel = 0;
     std::uintptr_t transform = 0;
     std::uint64_t stamp = 0;
-    std::uint64_t publicId = 0;
     float health = -1.f;
     float maxHealth = -1.f;
     float criticalHealth = -1.f;
@@ -369,11 +374,7 @@ struct DetailCacheEntry {
     int role = 0;
     std::string roleName;
     bool isCivilianRole = false;
-    std::wstring nickname;
-    std::wstring clanTag;
     std::wstring weaponName;
-    std::string nicknameUtf8;
-    std::string clanTagUtf8;
     std::string weaponNameUtf8;
     int weaponIndex = -1;
     bool isFiring = false;
@@ -546,6 +547,9 @@ static void ClearEntityCaches()
     g_lastTrackedKnockReadMs = 0;
     g_cachedEntityEntries.clear();
     g_entityDictStamp.Reset();
+    cachedSlots.clear();
+    g_publicIdToNick.clear();
+    slotRefreshStamp = 0;
     rigCache.clear();
     detailCache.clear();
     cachedMapDialogModel = 0;
@@ -574,7 +578,6 @@ static void PruneCaches()
     // the next pass.
     if (rigCache.size() > 1024) rigCache.clear();
     if (detailCache.size() > 1024) detailCache.clear();
-    if (g_slotIdentityCache.size() > 512) g_slotIdentityCache.clear();
     if (g_roleCache.size() > 512) g_roleCache.clear();
     if (g_weaponDescCache.size() > 512) g_weaponDescCache.clear();
 }
@@ -1012,12 +1015,15 @@ static void MatchViewsToEntities()
 static void PublishSnapshot()
 {
     auto snapshot = std::make_shared<Snapshot>();
+    snapshot->sessionGeneration = sessionGeneration;
     snapshot->entities = entities;
     snapshot->fastVehicles = fastVehicles;
     {
         std::lock_guard<std::mutex> lock(g_worldMutex);
         snapshot->world = g_worldState;
         snapshot->plots = g_plotState;
+        if (g_radarPlotGeneration == snapshot->sessionGeneration)
+            snapshot->radarPlots = g_radarPlotState;
         snapshot->inventory = g_inventoryState;
     }
     snapshot->camera = cameraState;
@@ -1048,11 +1054,10 @@ static void PublishSnapshot()
     snapshot->poseFreshOk = poseFreshOkAcc;
     snapshot->stampMs = GetTickCount64();
     snapshot->stampUs = SteadyMicros();
-    snapshot->sessionGeneration = sessionGeneration;
     snapshot->sessionChangedMs = sessionChangedMs;
     for (auto& entity : snapshot->entities) {
         if (localEntityId >= 0 && entity.entityId == localEntityId)
-            snapshot->localIsPolice = (RoleLabel(entity.role, entity.roleName) == "Police Officer");
+            snapshot->localIsPolice = (RoleIdentity(entity.role, entity.roleName) == PlayerRole::Cop);
         if (entity.entityId != localEntityId && !entity.isDead &&
             RobRunMemory::Finite(localPosition) && !localPosition.IsZero()) {
             const float dx = localPosition.x - entity.position.x;
@@ -1088,6 +1093,9 @@ void Shutdown()
         g_workerThread.join();
     if (g_worldWorkerThread.joinable())
         g_worldWorkerThread.join();
+    KillHistory::Detach();
+    g_publicIdBattle = 0;
+    g_localPublicId = 0;
     // Restore after stopping workers so g_workerThread cannot re-hide it.
     RestoreDefaultCrosshair();
 
@@ -1099,6 +1107,7 @@ void Shutdown()
         std::lock_guard<std::mutex> lock(g_worldMutex);
         g_worldState = std::make_shared<RobRunWorld::State>();
         g_plotState = std::make_shared<RobRunWorld::PlotState>();
+        g_radarPlotState.reset();
         g_inventoryState = std::make_shared<RobRunInventory::State>();
     }
     g_renderCameraModel.store(0, std::memory_order_relaxed);
@@ -1139,6 +1148,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     cachedLookDirDirect = 0;
     cachedPlayerRotationInput = 0;
     cachedUpdater = 0;
+    g_battleUpdater.store(0, std::memory_order_relaxed);
     sessionGeneration = 0;
     sessionChangedMs = 0;
     lastBattleModel = 0;
@@ -1150,18 +1160,17 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     lastSessionValid = false;
     failureCount = 0;
     updateCounter = 0;
+    fingerprintFailures = 0;
     gameRetryCountdown = 0;
     updaterRetryCountdown = 0;
     battleEntitiesRetryCountdown = 0;
     entities.clear();
     detailCache.clear();
     rigCache.clear();
-    cachedSlots.clear();
     cachedViews.clear();
     cachedViewOwner.clear();
     viewOwnerMisses.clear();
     viewsRefreshed = false;
-    slotRefreshStamp = 0;
     viewRefreshStamp = 0;
     cameraResolveStamp = 0;
     localChainStamp = 0;
@@ -1170,6 +1179,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
         std::lock_guard<std::mutex> lock(g_worldMutex);
         g_worldState = std::make_shared<RobRunWorld::State>();
         g_plotState = std::make_shared<RobRunWorld::PlotState>();
+        g_radarPlotState.reset();
         g_inventoryState = std::make_shared<RobRunInventory::State>();
     }
     worldRefreshStamp = 0;
@@ -1300,31 +1310,54 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                 const std::uintptr_t lc = cachedLocalCharacter;
                 if (bm > 0x10000) {
                     auto state = std::make_shared<RobRunWorld::State>();
-                    const bool worldOk = RobRunWorld::Read(bm, be, *state);
+                    const auto keyDoors = GetKeyDoorVisibility();
+                    const bool worldOk = RobRunWorld::Read(bm, be, *state, keyDoors.gold || keyDoors.purple,
+                        g_battleUpdater.load(std::memory_order_relaxed));
                     if ((wwCount % 100) == 1)
                         DLOG("WorldWorker #%d: Read=%d entities=%zu gen=%llu",
                              wwCount, worldOk, state->entities.size(), (unsigned long long)gen);
-                    if (worldOk && sessionGeneration == gen) {
+                    if (worldOk) {
                         std::lock_guard<std::mutex> lock(g_worldMutex);
-                        g_worldState = std::move(state);
-                        UpdateDynamicOccluders(g_worldState);
+                        if (sessionGeneration == gen) {
+                            state->CarryKeyDoorHistory(*g_worldState);
+                            g_worldState = std::move(state);
+                            UpdateDynamicOccluders(g_worldState);
+                        }
                     }
                     if (be > 0x10000 && sessionGeneration == gen) {
                         auto plots = std::make_shared<RobRunWorld::PlotState>();
                         const auto snapshot = GetSnapshot();
                         const Vector3 localPosition = snapshot ? snapshot->localPosition : Vector3{};
-                        if (RobRunWorld::ReadPlots(be, localPosition, *plots) && sessionGeneration == gen) {
+                        const int webRange = WebRadar::RequestedWorkbenchRange();
+                        const auto& world = ConfigInstance.World;
+                        const auto now = ((world.Enabled && world.HouseEsp) || webRange > 0)
+                            ? ReadBattleNowMs(be, false) : 0;
+                        const bool plotsOk = RobRunWorld::ReadPlots(be, localPosition, *plots, webRange, now);
+                        std::shared_ptr<const RobRunWorld::PlotState> previousRadar;
+                        {
                             std::lock_guard<std::mutex> lock(g_worldMutex);
-                            g_plotState = std::move(plots);
+                            if (g_radarPlotGeneration == gen) previousRadar = g_radarPlotState;
+                        }
+                        auto radar = previousRadar ? std::make_shared<RobRunWorld::PlotState>(*previousRadar)
+                            : std::make_shared<RobRunWorld::PlotState>();
+                        if (!plotsOk) plots = std::make_shared<RobRunWorld::PlotState>();
+                        radar->Remember(*plots, GetTickCount64());
+                        {
+                            std::lock_guard<std::mutex> lock(g_worldMutex);
+                            if (sessionGeneration == gen) {
+                                g_plotState = std::move(plots);
+                                g_radarPlotState = std::move(radar);
+                                g_radarPlotGeneration = gen;
+                            }
                         }
                     }
                 }
-                if (lc > 0x10000 && sessionGeneration == gen) {
+                if (bm > 0x10000 && sessionGeneration == gen) {
                     auto inv = std::make_shared<RobRunInventory::State>();
-                    if (RobRunInventory::Read(bm, lc, *inv, readCatalog.load()) && sessionGeneration == gen) {
-                        std::lock_guard<std::mutex> lock(g_worldMutex);
+                    RobRunInventory::Read(bm, lc, *inv, readCatalog.load());
+                    std::lock_guard<std::mutex> lock(g_worldMutex);
+                    if (sessionGeneration == gen && cachedBattleModel == bm && cachedLocalCharacter == lc)
                         g_inventoryState = std::move(inv);
-                    }
                 }
                 // Session changed while we were reading — clear stale published state
                 if (sessionGeneration != gen) {
@@ -1333,6 +1366,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                     std::lock_guard<std::mutex> lock(g_worldMutex);
                     g_worldState = std::make_shared<RobRunWorld::State>();
                     g_plotState = std::make_shared<RobRunWorld::PlotState>();
+                    g_radarPlotState.reset();
                     g_inventoryState = std::make_shared<RobRunInventory::State>();
                 }
             } catch (const std::exception& e) {
@@ -1492,6 +1526,7 @@ static std::uintptr_t FindUpdater(std::uintptr_t game, std::uintptr_t battleMode
                 if (!IsClass(updater, "BattleEntitiesUpdater")) continue;
                 if (ReadPtr(updater + rr::BattleEntitiesUpdater::_battleModel) != battleModel)
                     continue;
+                g_battleUpdater.store(IsClass(c, "BattleUpdater") ? c : 0, std::memory_order_relaxed);
                 return updater;
             }
         }
@@ -1581,48 +1616,18 @@ static std::string NormalizeRoleName(const std::string& raw, bool& isCivilianRol
 {
     isCivilianRole = false;
     if (raw.empty()) return {};
-    std::string lower;
-    lower.reserve(raw.size());
+    std::string id;
+    id.reserve(raw.size());
     for (unsigned char ch : raw) {
-        if (ch < 0x20 || ch > 0x7E) continue;
-        lower.push_back(static_cast<char>(std::tolower(ch)));
+        if (ch >= 0x20 && ch <= 0x7E && std::isalnum(ch))
+            id.push_back(static_cast<char>(std::tolower(ch)));
     }
-    if (lower.empty()) return {};
-    const auto first = lower.find_first_not_of(' ');
-    if (first != std::string::npos) {
-        const auto name = lower.substr(first, lower.find_last_not_of(' ') - first + 1);
-        isCivilianRole = name == "civilian" || name == "civilianrole" ||
-            name == "rolecivilian" || name == "role_civilian" || name == "civilian_role";
-    }
-
-    // Police first — "robbery" contains "rob" which would false-positive as Criminal
-    if (lower.find("polic") != std::string::npos ||
-        lower.find("cop") != std::string::npos ||
-        lower.find("officer") != std::string::npos ||
-        lower.find("swat") != std::string::npos ||
-        lower.find("guard") != std::string::npos ||
-        lower.find("sheriff") != std::string::npos)
-        return "Police Officer";
-    if (lower.find("crim") != std::string::npos ||
-        lower.find("robber") != std::string::npos ||
-        lower.find("thief") != std::string::npos ||
-        lower.find("bandit") != std::string::npos ||
-        lower.find("gang") != std::string::npos)
-        return "Criminal";
-    if (lower.find("civil") != std::string::npos ||
-        lower.find("citizen") != std::string::npos ||
-        lower.find("settler") != std::string::npos ||
-        lower.find("bystander") != std::string::npos ||
-        lower.find("npc") != std::string::npos)
-        return "Civilian";
-    if (lower.find("hub") != std::string::npos)
-        return "Hubber";
-
-    std::string clean;
-    for (unsigned char ch : raw) {
-        if (ch >= 0x20 && ch <= 0x7E) clean.push_back(static_cast<char>(ch));
-    }
-    return clean;
+    const auto role = RegisteredRole(id);
+    isCivilianRole = role == PlayerRole::Citizen || role == PlayerRole::Settler ||
+        id.find("civil") != std::string::npos || id.find("citizen") != std::string::npos ||
+        id.find("settler") != std::string::npos || id.find("bystander") != std::string::npos ||
+        id.find("npc") != std::string::npos;
+    return role == PlayerRole::Unknown ? std::string{} : std::string(PlayerRoleName(role));
 }
 
 static bool ResolveRoleFromObject(std::uintptr_t obj, int& outRoleId,
@@ -1659,6 +1664,9 @@ static bool ResolveRoleFromObject(std::uintptr_t obj, int& outRoleId,
         dst = norm;
         return true;
     };
+
+    if (clsName == "PlayerRoleDescription")
+        return readIl2CppStringField(rr::IdentifiedBase::Id, outRoleName);
 
     const auto fields = Il2Cpp::Fields(klass);
     if (!fields.empty()) {
@@ -1728,7 +1736,16 @@ static bool ResolveRoleFromObject(std::uintptr_t obj, int& outRoleId,
     return false;
 }
 
-static void ApplyRoleFromWrapper(std::uintptr_t roleWrapper, EntityData& entity)
+static std::uintptr_t ReadCarOwnerRoleData(std::uintptr_t roleModel)
+{
+    if (!Il2Cpp::IsClass(roleModel, "PrimitiveModel`1"))
+        return 0;
+    // The car's PrimitiveModel ends at +0x18. Its _data object contains the role value.
+    const auto data = ReadPtr(roleModel + rr::PrimitiveData::ModelData);
+    return Il2Cpp::IsClass(data, "ReferenceData`1") ? data : 0;
+}
+
+static void ApplyRoleFromWrapper(std::uintptr_t roleWrapper, EntityData& entity, bool isCarOwner = false)
 {
     if (roleWrapper <= 0x10000) return;
 
@@ -1736,13 +1753,20 @@ static void ApplyRoleFromWrapper(std::uintptr_t roleWrapper, EntityData& entity)
     // address while its inner RoleDescription* (+0x18) mutates live when a
     // Civilian becomes a Criminal. Read the inner value fresh and cache only
     // by the immutable RoleDescription* singleton pointer.
+    const auto valueWrapper = isCarOwner ? ReadCarOwnerRoleData(roleWrapper) : roleWrapper;
     std::uintptr_t innerPtr = 0;
-    if (!TargetProcess.ReadFresh(roleWrapper + rr::ReferenceData::Value, &innerPtr, sizeof(innerPtr)))
-        innerPtr = ReadPtr(roleWrapper + rr::ReferenceData::Value);
+    if (valueWrapper != 0) {
+        const auto valueAddr = valueWrapper + rr::ReferenceData::Value;
+        if (!TargetProcess.ReadFresh(valueAddr, &innerPtr, sizeof(innerPtr)))
+            innerPtr = ReadPtr(valueAddr);
+        if (isCarOwner && !Il2Cpp::IsClass(innerPtr, "PlayerRoleDescription"))
+            innerPtr = 0;
+    }
 
     if (innerPtr > 0x10000 && innerPtr < 0x7FFFFFFFFFFFull) {
         const auto it = g_roleCache.find(innerPtr);
-        if (it != g_roleCache.end() && it->second.resolved) {
+        if (it != g_roleCache.end() && it->second.resolved &&
+            (!isCarOwner || !it->second.roleName.empty())) {
             if (!it->second.roleName.empty()) entity.roleName = it->second.roleName;
             if (it->second.roleId != 0) entity.role = it->second.roleId;
             entity.isCivilianRole = it->second.isCivilianRole;
@@ -1774,7 +1798,7 @@ static void ApplyRoleFromWrapper(std::uintptr_t roleWrapper, EntityData& entity)
             }
         }
 
-        if (Il2Cpp::ClassOf(innerPtr) != 0) {
+        if (!isCarOwner && Il2Cpp::ClassOf(innerPtr) != 0) {
             if (roleId != 0 || !roleName.empty())
                 g_roleCache[innerPtr] = RoleCacheEntry{ roleId, roleName, true, entity.isCivilianRole };
             return;
@@ -1795,7 +1819,7 @@ static void ApplyRoleFromWrapper(std::uintptr_t roleWrapper, EntityData& entity)
     if (Il2Cpp::ReadPrimitiveInt(roleWrapper, role)) {
         if (role == 1257638368) {
             entity.role = role;
-            entity.roleName = "Criminal";
+            entity.roleName = "Robber";
         } else if (role > 0 && role < 100000) {
             entity.role = role;
         }
@@ -1887,7 +1911,7 @@ static void ReadCommonState(std::uintptr_t characterModel, EntityData& entity)
 // Current battle clock in Unix milliseconds. Reload/knockdown end timestamps
 // are compared against this instead of the wall clock: the server clock can
 // drift, and a timestamp that is already in the past must not read as active.
-static std::int64_t ReadBattleNowMs(std::uintptr_t battleEntities)
+static std::int64_t ReadBattleNowMs(std::uintptr_t battleEntities, bool allowWallClock)
 {
     if (battleEntities > 0x10000) {
         const std::uintptr_t localPlayer = ReadPtr(
@@ -1907,6 +1931,7 @@ static std::int64_t ReadBattleNowMs(std::uintptr_t battleEntities)
             if (t > 1000000000000LL) return t;
         }
     }
+    if (!allowWallClock) return 0;
     FILETIME ft{};
     GetSystemTimeAsFileTime(&ft);
     const std::uint64_t t100ns =
@@ -2191,98 +2216,151 @@ static void ReadWeaponName(std::uintptr_t characterModel, std::wstring& out, int
     }
 }
 
-// Read a slot identity string. The new offset set stores Il2CppString*
-// directly on BattleCharacterSlotData (+0x30 / +0x38); older sessions put a
-// reference wrapper at that field whose value is +0x18. Validate the runtime
-// class so a wrapper cannot be mistaken for a string.
-static bool ReadSlotString(std::uintptr_t owner, std::uintptr_t field, std::wstring& out)
+static void ReadSlotString(std::uintptr_t value, std::wstring& out)
 {
-    out.clear();
-    if (owner <= 0x10000) return false;
-
-    const std::uintptr_t value = ReadPtr(owner + field);
-    if (value <= 0x10000) return false;
-
-    if (RobRunMemory::ReadString(value, out) && !out.empty())
-        return true;
-
-    const std::uintptr_t wrapped = ReadPtr(value + rr::BattleCharacterSlotData::wrapper_value);
-    if (wrapped > 0x10000 && wrapped != value &&
-        RobRunMemory::ReadString(wrapped, out) && !out.empty())
-        return true;
-
-    out.clear();
-    return false;
-}
-
-// The slot dictionary value is a BattleCharacterSlotModel in this build. Its
-// _data field is the BattleCharacterSlotData that carries EntityId/PublicId,
-// while the nickname moved onto the model itself. Older sessions stored the
-// data object directly, so keep resolving that layout when the class check
-// does not identify a slot model.
-static bool IsSlotModel(std::uintptr_t slotValue)
-{
-    return slotValue > 0x10000 &&
-        Il2Cpp::IsClass(slotValue, "BattleCharacterSlotModel");
-}
-
-static std::uintptr_t SlotDataOf(std::uintptr_t slotValue)
-{
-    if (slotValue <= 0x10000) return 0;
-    if (!IsSlotModel(slotValue)) return slotValue;
-    const std::uintptr_t data = ReadPtr(
-        slotValue + rr::BattleCharacterSlotModel::_data);
-    return (data > 0x10000 && data != slotValue) ? data : 0;
-}
-
-static void ReadSlotIdentity(std::uintptr_t slotValue, EntityData& entity)
-{
-    if (slotValue <= 0x10000) return;
-
-    const auto it = g_slotIdentityCache.find(slotValue);
-    if (it != g_slotIdentityCache.end() && it->second.valid) {
-        entity.nickname = it->second.nickname;
-        entity.clanTag = it->second.clanTag;
-        entity.publicId = it->second.publicId;
-        return;
+    if (value <= 0x10000) return;
+    if (!IsClass(value, "String")) {
+        value = ReadPtr(value + rr::BattleCharacterSlotData::wrapper_value);
+        if (!IsClass(value, "String")) return;
     }
+    RobRunMemory::ReadString(value, out);
+}
 
-    const bool slotIsModel = IsSlotModel(slotValue);
-    const std::uintptr_t slotData = SlotDataOf(slotValue);
-    if (!slotData) return;
+static bool ReadSlotIdentity(std::uintptr_t value, std::int32_t& id, SlotIdentity& identity)
+{
+    auto klass = Il2Cpp::ClassOf(value);
+    std::uintptr_t slotModel = 0;
+    if (Il2Cpp::ClassNameOfClass(klass) == "BattleCharacterSlotModel") {
+        slotModel = value;
+        value = ReadPtr(value + rr::BattleCharacterSlotModel::_data);
+        klass = Il2Cpp::ClassOf(value);
+    }
+    if (Il2Cpp::ClassNameOfClass(klass) != "BattleCharacterSlotData") return false;
 
-    if (slotIsModel) {
-        ReadSlotString(slotValue, rr::BattleCharacterSlotModel::Nickname, entity.nickname);
-        ReadSlotString(slotData, rr::BattleCharacterSlotData::ClanTag, entity.clanTag);
+    // Read scalar and wrapped IDs according to the field types in this build.
+    Il2Cpp::Field entityField{};
+    Il2Cpp::Field publicField{};
+    if (!Il2Cpp::FindField(klass, "<EntityId>k__BackingField", entityField) ||
+        !Il2Cpp::FindField(klass, "<PublicId>k__BackingField", publicField) ||
+        entityField.offset < 0x10 || publicField.offset < 0x10) return false;
+
+    const auto entityAddress = value + entityField.offset;
+    const auto publicAddress = value + publicField.offset;
+    std::int32_t entityId = -1;
+    if (entityField.typeCode == rr::Il2CppType::CodeInt32 ||
+        entityField.typeCode == rr::Il2CppType::CodeUInt32) {
+        if (!RobRunMemory::ReadBytes(entityAddress, &entityId, sizeof(entityId))) return false;
+    } else if (entityField.typeCode == rr::Il2CppType::CodeClass ||
+        entityField.typeCode == rr::Il2CppType::CodeGenericInstance) {
+        const auto wrapper = ReadPtr(entityAddress);
+        if (!Il2Cpp::ClassOf(wrapper) || !Il2Cpp::ReadPrimitiveInt(wrapper, entityId)) return false;
     } else {
-        // Legacy direct-data layout: nickname +0x30, clan tag +0x38.
-        constexpr std::uintptr_t kLegacyNickname = 0x30;
-        constexpr std::uintptr_t kLegacyClanTag  = 0x38;
-        ReadSlotString(slotData, kLegacyNickname, entity.nickname);
-        ReadSlotString(slotData, kLegacyClanTag, entity.clanTag);
+        return false;
     }
+    if (entityId < 0 || (id >= 0 && id != entityId)) return false;
+    id = entityId;
 
-    const std::uintptr_t pubWrap = ReadPtr(slotData + rr::BattleCharacterSlotData::PublicId);
-    if (pubWrap > 0x10000) {
-        const std::int64_t val = RobRunMemory::ReadInt64(pubWrap + 0x18);
-        if (val > 0)
-            entity.publicId = static_cast<std::uint64_t>(val);
-        else {
-            const std::int64_t raw = RobRunMemory::ReadInt64(slotData + rr::BattleCharacterSlotData::PublicId);
-            if (raw > 0) entity.publicId = static_cast<std::uint64_t>(raw);
+    std::int64_t publicId = 0;
+    if (publicField.typeCode == rr::Il2CppType::CodeInt64 ||
+        publicField.typeCode == rr::Il2CppType::CodeUInt64) {
+        publicId = RobRunMemory::ReadInt64(publicAddress);
+    } else if (publicField.typeCode == rr::Il2CppType::CodeClass ||
+        publicField.typeCode == rr::Il2CppType::CodeGenericInstance) {
+        const auto wrapper = ReadPtr(publicAddress);
+        if (Il2Cpp::ClassOf(wrapper))
+            Il2Cpp::ReadPrimitiveInt64(wrapper, publicId);
+    }
+    if (publicId > 0) identity.publicId = static_cast<std::uint64_t>(publicId);
+
+    Il2Cpp::Field nickname{};
+    Il2Cpp::Field clan{};
+    if (slotModel)
+        ReadSlotString(ReadPtr(slotModel + rr::BattleCharacterSlotModel::Nickname), identity.nickname);
+    if (identity.nickname.empty() &&
+        Il2Cpp::FindField(klass, "<Nickname>k__BackingField", nickname) && nickname.offset >= 0x10)
+        ReadSlotString(ReadPtr(value + nickname.offset), identity.nickname);
+    if (Il2Cpp::FindField(klass, "<ClanTag>k__BackingField", clan) && clan.offset >= 0x10)
+        ReadSlotString(ReadPtr(value + clan.offset), identity.clanTag);
+    identity.nicknameUtf8 = RobRunMemory::WideToUtf8(identity.nickname);
+    identity.clanTagUtf8 = RobRunMemory::WideToUtf8(identity.clanTag);
+    return true;
+}
+
+static std::uintptr_t FindClientSlotDictionary(std::uintptr_t model)
+{
+    const auto klass = Il2Cpp::ClassOf(model);
+    if (Il2Cpp::ClassNameOfClass(klass) != "ClientCharacterSlotsModel") return 0;
+    Il2Cpp::Field field{};
+    if (!Il2Cpp::FindField(klass, "_slotByEntityId", field) || field.offset < 0x10) return 0;
+    return ReadPtrFresh(model + field.offset);
+}
+
+static void RefreshSlotRoster(std::uintptr_t actorSlots)
+{
+    std::unordered_map<std::int32_t, SlotIdentity> fresh;
+    std::unordered_map<std::uint64_t, std::int32_t> publicIdOwners;
+    auto add = [&](std::int32_t id, std::uintptr_t value) {
+        SlotIdentity identity;
+        if (!ReadSlotIdentity(value, id, identity)) return;
+        if (identity.publicId != 0) {
+            const auto [owner, inserted] = publicIdOwners.emplace(identity.publicId, id);
+            if (!inserted && owner->second != id) {
+                // An account cannot identify two live slots. Withhold both
+                // labels until the roster resolves the conflicting entries.
+                fresh.erase(owner->second);
+                owner->second = -1;
+                return;
+            }
+        }
+        fresh.try_emplace(id, std::move(identity));
+    };
+
+    auto dictionary = FindClientSlotDictionary(ReadPtrFresh(
+        cachedBattleModel + rr::BattleModel::CharacterSlotsModel));
+    if (dictionary <= 0x10000)
+        dictionary = FindClientSlotDictionary(actorSlots);
+    if (dictionary <= 0x10000) {
+        const auto typeInfo = ReadPtr(gaBase + rr::TypeInfo::ClientCharacterSlotsModel);
+        const auto statics = typeInfo > 0x10000 ? ReadPtr(typeInfo + rr::Klass::static_fields) : 0;
+        if (statics > 0x10000)
+            dictionary = FindClientSlotDictionary(ReadPtrFresh(statics));
+    }
+    if (dictionary > 0x10000) {
+        std::vector<RobRunMemory::DictEntry> entries;
+        if (RobRunMemory::ReadDictIntFresh(dictionary, entries, 65536)) {
+            for (const auto& entry : entries) {
+                if (entry.key >= 0) add(entry.key, entry.value);
+            }
         }
     } else {
-        const std::int64_t raw = RobRunMemory::ReadInt64(slotData + rr::BattleCharacterSlotData::PublicId);
-        if (raw > 0) entity.publicId = static_cast<std::uint64_t>(raw);
+        const auto legacyModel = ReadPtrFresh(cachedBattleModel + rr::BattleModel::CharacterSlotsModelLegacy);
+        if (IsClass(legacyModel, "BattleCharacterSlotsModel")) {
+            const auto legacyClass = Il2Cpp::ClassOf(legacyModel);
+            Il2Cpp::Field field{};
+            std::vector<RobRunMemory::RefDictEntry> entries;
+            if (Il2Cpp::FindField(legacyClass, "_slots", field) && field.offset >= 0x10 &&
+                RobRunMemory::ReadDictRef(ReadPtrFresh(legacyModel + field.offset), entries)) {
+                for (const auto& entry : entries) add(-1, entry.value);
+            }
+        } else {
+            const auto root = ReadPtrFresh(cachedBattleEntities + rr::BattleEntitiesModel::CharacterSlotsRoot);
+            std::vector<RobRunMemory::DictEntry> entries;
+            if (root > 0x10000 && RobRunMemory::ReadDictIntFresh(
+                    ReadPtrFresh(root + rr::CharacterSlotsRoot::SlotDict), entries, 65536)) {
+                for (const auto& entry : entries) {
+                    if (entry.key >= 0) add(entry.key, entry.value);
+                }
+            }
+        }
     }
 
-    if (entity.publicId > 0 || !entity.nickname.empty()) {
-        g_slotIdentityCache[slotValue] = SlotIdentityCache{
-            entity.nickname, entity.clanTag, entity.publicId, true
-        };
-        if (entity.publicId > 0 && !entity.nickname.empty()) {
-            g_publicIdToNick[entity.publicId] = RobRunMemory::WideToUtf8(entity.nickname);
-        }
+    // Also replace the account lookup used by vehicle labels. A confirmed
+    // empty roster or a failed read cannot keep old identities alive.
+    cachedSlots.swap(fresh);
+    g_publicIdToNick.clear();
+    for (const auto& [id, identity] : cachedSlots) {
+        if (identity.publicId != 0 && !identity.nicknameUtf8.empty())
+            g_publicIdToNick.emplace(identity.publicId, identity.nicknameUtf8);
     }
 }
 
@@ -2750,16 +2828,14 @@ static bool IsPartyMember(std::int32_t entityId, std::uint64_t publicId)
         g_party.entityIds.end();
 }
 
-static int fingerprintFailures = 0;
-
 static void RevalidateSession()
 {
     if (!gaBase) return;
 
-    // The PE fingerprint is the hard gate. Accessor signatures are advisory:
-    // they surface unexpected toolchain changes without forcing repeated
-    // re-resolution when a signature prefix differs.
-    if (!Il2Cpp::VerifyFingerprint()) {
+    // A readable header for another build can still be used for best-effort
+    // session revalidation. Repeated header read failures need cache recovery.
+    const auto fingerprint = Il2Cpp::VerifyFingerprint(gaBase);
+    if (fingerprint == Il2Cpp::BuildFingerprint::Unavailable) {
         // A single failed read of the PE header can be a DMA hiccup. Clearing
         // the whole session on the first miss forces a full re-resolve and
         // drops every cached rig, which shows up as a skeleton stutter.
@@ -2775,12 +2851,14 @@ static void RevalidateSession()
         cachedLookDirDirect = 0;
         cachedPlayerRotationInput = 0;
         cachedUpdater = 0;
+        g_battleUpdater.store(0, std::memory_order_relaxed);
         Il2Cpp::ResetCaches();
         fingerprintFailures = 0;
         return;
     }
     fingerprintFailures = 0;
-    (void)Il2Cpp::VerifyAccessors();
+    if (fingerprint == Il2Cpp::BuildFingerprint::Match)
+        (void)Il2Cpp::VerifyAccessors();
 
     if (cachedGame && !IsClass(cachedGame, "Game")) {
         DLOG("GameRoot: class check failed for cachedGame=0x%llx", (unsigned long long)cachedGame);
@@ -4106,7 +4184,8 @@ static void ReadFastVehicles()
                     meta.ownerPublicId = readOwnerPublicId(ReadPtr(e.value + ownerOff));
                 if (ownerRoleOff != 0) {
                     EntityData roleScratch{};
-                    ApplyRoleFromWrapper(ReadPtr(e.value + ownerRoleOff), roleScratch);
+                    ApplyRoleFromWrapper(ReadPtr(e.value + ownerRoleOff), roleScratch,
+                        kind == RobRunWorld::Kind::Car);
                     meta.ownerRoleName = std::move(roleScratch.roleName);
                 }
                 if (ctrlOwnerOff != 0) {
@@ -4322,6 +4401,7 @@ static void UpdateInternal()
             std::lock_guard<std::mutex> lock(g_worldMutex);
             g_worldState = std::make_shared<RobRunWorld::State>();
             g_plotState = std::make_shared<RobRunWorld::PlotState>();
+            g_radarPlotState.reset();
         } else if (cachedBattleModel > 0x10000 && cachedBattleEntities > 0x10000) {
             // Same BattleModel, but the entities model under it may have been
             // rebuilt (entering or leaving a raid without a sector change).
@@ -4351,6 +4431,7 @@ static void UpdateInternal()
             std::lock_guard<std::mutex> lock(g_worldMutex);
             g_worldState = std::make_shared<RobRunWorld::State>();
             g_plotState = std::make_shared<RobRunWorld::PlotState>();
+            g_radarPlotState.reset();
             g_inventoryState = std::make_shared<RobRunInventory::State>();
         }
         worldRefreshStamp = 0;
@@ -4608,130 +4689,6 @@ static void UpdateInternal()
     }
     const auto& views = cachedViewOwner;
 
-    {
-        const std::uint64_t slotNow = GetTickCount64();
-        if (slotRefreshStamp == 0 || slotNow - slotRefreshStamp >= 3000)
-        {
-            slotRefreshStamp = slotNow;
-
-            std::vector<RobRunMemory::DictEntry> slotEntries;
-            bool slotsRead = false;
-
-            // 1. ClientCharacterSlotsModel on BattleModel (+0x248) -> _slotByEntityId (+0x18)
-            const std::uintptr_t slotsModel = ReadPtr(
-                cachedBattleModel + rr::BattleModel::CharacterSlotsModel);
-            if (slotsModel > 0x10000) {
-                std::uintptr_t slotDictionary = ReadPtr(
-                    slotsModel + rr::CharacterSlotsModel::SlotDict);
-                slotsRead = RobRunMemory::ReadDictInt(slotDictionary, slotEntries);
-                if (!slotsRead || slotEntries.empty()) {
-                    slotDictionary = ReadPtr(
-                        slotsModel + rr::CharacterSlotsModel::SlotDictLegacy);
-                    slotsRead = RobRunMemory::ReadDictInt(slotDictionary, slotEntries);
-                }
-            }
-
-            // 2. ClientCharacterSlotsModel via TypeInfo static singleton
-            if (!slotsRead || slotEntries.empty()) {
-                const std::uintptr_t typeInfo = ReadPtr(gaBase + rr::TypeInfo::ClientCharacterSlotsModel);
-                if (typeInfo > 0x10000) {
-                    const std::uintptr_t statics = ReadPtr(typeInfo + rr::Klass::static_fields);
-                    if (statics > 0x10000) {
-                        const std::uintptr_t clientSlots = ReadPtr(statics);
-                        if (clientSlots > 0x10000) {
-                            const std::uintptr_t slotDict = ReadPtr(clientSlots + rr::CharacterSlotsModel::SlotDict);
-                            slotsRead = RobRunMemory::ReadDictInt(slotDict, slotEntries);
-                        }
-                    }
-                }
-            }
-
-            // 3. BattleCharacterSlotsModel on BattleModel (+0x4D0)
-            if (!slotsRead || slotEntries.empty()) {
-                const std::uintptr_t battleSlotsModel = ReadPtr(
-                    cachedBattleModel + rr::BattleModel::CharacterSlotsModelLegacy);
-                if (battleSlotsModel > 0x10000) {
-                    std::uintptr_t slotDict = ReadPtr(battleSlotsModel + 0x18);
-                    if (slotDict <= 0x10000) slotDict = ReadPtr(battleSlotsModel + 0x10);
-                    std::vector<RobRunMemory::RefDictEntry> refEntries;
-                    if (RobRunMemory::ReadDictRef(slotDict, refEntries) && !refEntries.empty()) {
-                        for (const auto& re : refEntries) {
-                            if (re.value <= 0x10000) continue;
-                            const std::uintptr_t slotData = ReadPtr(re.value + rr::BattleCharacterSlotModel::_data);
-                            if (slotData > 0x10000) {
-                                const std::uintptr_t entityIdWrap = ReadPtr(slotData + rr::BattleCharacterSlotData::EntityId);
-                                std::int32_t entId = -1;
-                                if (entityIdWrap > 0x10000 && Il2Cpp::ReadPrimitiveInt(entityIdWrap, entId) && entId >= 0) {
-                                    slotEntries.push_back({ 0, 0, entId, 0, re.value });
-                                    slotsRead = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4. BattleEntitiesModel CharacterSlotsRoot fallback
-            if (!slotsRead || slotEntries.empty()) {
-                const std::uintptr_t slotsRoot = ReadPtr(
-                    cachedBattleEntities + rr::BattleEntitiesModel::CharacterSlotsRoot);
-                if (slotsRoot > 0x10000) {
-                    const std::uintptr_t slotDictionary = ReadPtr(
-                        slotsRoot + rr::CharacterSlotsRoot::SlotDict);
-                    slotsRead = RobRunMemory::ReadDictInt(slotDictionary, slotEntries);
-                }
-            }
-
-            if (slotsRead && !slotEntries.empty()) {
-                std::unordered_map<std::int32_t, std::uintptr_t> fresh;
-                fresh.reserve(slotEntries.size());
-                for (const auto& entry : slotEntries) {
-                    if (entry.key >= 0 && entry.value > 0x10000)
-                        fresh[entry.key] = entry.value;
-                }
-                if (!fresh.empty()) {
-                    cachedSlots.swap(fresh);
-                    // Prime publicId -> nickname map for all server slots so far
-                    // moving vehicles can display their owner's name on the map.
-                    for (const auto& kv : cachedSlots) {
-                        EntityData slotScratch{};
-                        ReadSlotIdentity(kv.second, slotScratch);
-                    }
-                }
-            }
-        }
-    }
-    const auto& slots = cachedSlots;
-
-    // Party membership is refreshed at 1 Hz. The local public id comes from the
-    // player entity model; the slot dictionary is the fallback because slot
-    // data always carries a raw int64 public id.
-    std::uint64_t localPublicId = 0;
-    if (localPlayer > 0x10000) {
-        const std::int64_t value = RobRunMemory::ReadInt64(
-            localPlayer + rr::PlayerEntityModel::PublicId);
-        if (value > 0) localPublicId = static_cast<std::uint64_t>(value);
-    }
-    if (localPublicId == 0 && localEntityId > 0) {
-        const auto localSlot = slots.find(localEntityId);
-        if (localSlot != slots.end()) {
-            const std::uintptr_t slotData = SlotDataOf(localSlot->second);
-            if (slotData > 0x10000) {
-                const std::uintptr_t pubWrap = ReadPtr(
-                    slotData + rr::BattleCharacterSlotData::PublicId);
-                const std::int64_t value = (pubWrap > 0x10000)
-                    ? RobRunMemory::ReadInt64(pubWrap + rr::BattleCharacterSlotData::wrapper_value)
-                    : RobRunMemory::ReadInt64(slotData + rr::BattleCharacterSlotData::PublicId);
-                if (value > 0) localPublicId = static_cast<std::uint64_t>(value);
-            }
-        }
-    }
-    const std::uint64_t partyNow = GetTickCount64();
-    if (g_partyStamp == 0 || partyNow - g_partyStamp >= 1000) {
-        g_partyStamp = partyNow;
-        RefreshParty(cachedBattleModel, cachedGame, localEntityId, localPublicId);
-    }
-
     const std::uint64_t tAfterViews = SteadyMicros();
     tViewsUs = tAfterViews - tAfterRoots;
 
@@ -4778,6 +4735,7 @@ static void UpdateInternal()
 
         struct EntityWork {
             std::int32_t entityId = 0;
+            std::uintptr_t entityModel = 0;
             std::uintptr_t characterModel = 0;
             std::uintptr_t transform = 0;
             std::uintptr_t blockAddress = 0;
@@ -4809,29 +4767,39 @@ static void UpdateInternal()
         const std::uint64_t resolveNow = GetTickCount64();
         const bool forceFullResolve = resolveNow - fullResolveStamp >= 2000;
         if (forceFullResolve) fullResolveStamp = resolveNow;
+        bool refreshSlots = slotRefreshStamp == 0 || resolveNow - slotRefreshStamp >= 1000;
 
         for (const auto& entry : entityEntries) {
             if (entry.value <= 0x10000) continue;
             PreResolve p{ entry.key, entry.value, 0, 0, 0, 0 };
-            if (!forceFullResolve) {
-                const auto cd = detailCache.find(entry.key);
-                if (cd != detailCache.end() && cd->second.characterModel > 0x10000)
-                    p.clientModel = cd->second.characterModel;
-                else
-                    needResolve.push_back(pre.size());
-            } else {
+            const auto cd = detailCache.find(entry.key);
+            if (cd != detailCache.end() && cd->second.entityModel != entry.value) {
+                if (cd->second.entityModel != 0) {
+                    // Reused ID or a move between replicated model types.
+                    // Resolve the new model and roster before publishing it.
+                    refreshSlots = true;
+                    rigCache.erase(entry.key);
+                }
+                detailCache.erase(cd);
                 needResolve.push_back(pre.size());
+            } else if (forceFullResolve || cd == detailCache.end() || cd->second.characterModel <= 0x10000) {
+                needResolve.push_back(pre.size());
+            } else {
+                p.clientModel = cd->second.characterModel;
             }
             pre.push_back(p);
         }
 
-        if (!needResolve.empty()) {
+        if (!needResolve.empty() || refreshSlots) {
             Memory::ScopedScatter sc(TargetProcess, /*cached=*/true);
             if (sc.handle) {
+                if (refreshSlots) {
+                    for (auto& p : pre)
+                        TargetProcess.AddScatterReadRequest(sc,
+                            p.entityModel + rr::BattleCharacterEntityModel::Slots,
+                            &p.slotsModel, sizeof(std::uintptr_t));
+                }
                 for (auto idx : needResolve) {
-                    TargetProcess.AddScatterReadRequest(sc,
-                        pre[idx].entityModel + rr::BattleCharacterEntityModel::Slots,
-                        &pre[idx].slotsModel, sizeof(std::uintptr_t));
                     TargetProcess.AddScatterReadRequest(sc,
                         pre[idx].entityModel + rr::BattleCharacterEntityModel::ClientModel,
                         &pre[idx].clientModel, sizeof(std::uintptr_t));
@@ -4864,18 +4832,36 @@ static void UpdateInternal()
                 characterModel = p.entityModel;
 
             p.clientModel = characterModel;
+        }
 
-            // Populate cachedSlots directly from this entity's _slots if cachedSlots is still empty
-            if (p.slotsModel > 0x10000 && cachedSlots.empty()) {
-                const std::uintptr_t slotDict = ReadPtr(p.slotsModel + rr::CharacterSlotsModel::SlotDict);
-                std::vector<RobRunMemory::DictEntry> directEntries;
-                if (slotDict > 0x10000 && RobRunMemory::ReadDictInt(slotDict, directEntries)) {
-                    for (const auto& se : directEntries) {
-                        if (se.key >= 0 && se.value > 0x10000)
-                            cachedSlots[se.key] = se.value;
-                    }
+        if (refreshSlots) {
+            slotRefreshStamp = resolveNow;
+            std::uintptr_t actorSlots = 0;
+            for (const auto& p : pre) {
+                if (p.slotsModel > 0x10000 && IsClass(p.slotsModel, "ClientCharacterSlotsModel")) {
+                    actorSlots = p.slotsModel;
+                    break;
                 }
             }
+            RefreshSlotRoster(actorSlots);
+        }
+
+        auto localSlot = cachedSlots.find(localEntityId);
+        const auto partyNow = GetTickCount64();
+        if (g_partyStamp == 0 || partyNow - g_partyStamp >= 1000) {
+            g_partyStamp = partyNow;
+            std::uint64_t localPublicId = 0;
+            if (localPlayer > 0x10000) {
+                const auto value = RobRunMemory::ReadInt64(localPlayer + rr::PlayerEntityModel::PublicId);
+                if (value > 0) localPublicId = static_cast<std::uint64_t>(value);
+            }
+            if (localPublicId == 0 && localSlot != cachedSlots.end())
+                localPublicId = localSlot->second.publicId;
+            if (localPublicId) {
+                g_publicIdBattle = cachedBattleModel.load(std::memory_order_relaxed);
+                g_localPublicId = localPublicId;
+            }
+            RefreshParty(cachedBattleModel, cachedGame, localEntityId, localPublicId);
         }
 
         // ---------------------------------------------------------------
@@ -4890,6 +4876,7 @@ static void UpdateInternal()
             if (p.clientModel <= 0x10000) continue;
             EntityWork w{};
             w.entityId = p.key;
+            w.entityModel = p.entityModel;
             w.characterModel = p.clientModel;
             const auto cd = detailCache.find(p.key);
             if (cd != detailCache.end() &&
@@ -4919,8 +4906,9 @@ static void UpdateInternal()
                 if (work[idx].transform > 0x10000) {
                     work[idx].blockAddress = work[idx].transform +
                         rr::CharacterTransformModel::Position;
-                    detailCache[work[idx].entityId].transform =
-                        work[idx].transform;
+                    auto& detail = detailCache[work[idx].entityId];
+                    detail.entityModel = work[idx].entityModel;
+                    detail.transform = work[idx].transform;
                 }
             }
         }
@@ -5336,6 +5324,7 @@ static void UpdateInternal()
             if (!modelChanged) --detailBudget;
             if (modelChanged) {
                 det = DetailCacheEntry{};
+                det.entityModel = w.entityModel;
                 det.characterModel = w.characterModel;
                 det.transform = w.transform;
             }
@@ -5630,20 +5619,6 @@ static void UpdateInternal()
                     det.weaponIndex = -1;
                 }
 
-                // Slot identity (sequential, cached)
-                if (det.publicId == 0 || det.nickname.empty()) {
-                    const auto slotIt = slots.find(s.entityId);
-                    if (slotIt != slots.end()) {
-                        EntityData slotScratch{};
-                        ReadSlotIdentity(slotIt->second, slotScratch);
-                        det.nickname = std::move(slotScratch.nickname);
-                        det.clanTag = std::move(slotScratch.clanTag);
-                        det.nicknameUtf8 = RobRunMemory::WideToUtf8(det.nickname);
-                        det.clanTagUtf8 = RobRunMemory::WideToUtf8(det.clanTag);
-                        det.publicId = slotScratch.publicId;
-                    }
-                }
-
                 // Cost block (already scatter-read)
                 if (s.costModel > 0x10000) {
                     det.bagValue = s.costs.charInv;
@@ -5728,29 +5703,28 @@ static void UpdateInternal()
             entity.isCivilianRole = detail.isCivilianRole;
             entity.inVehicle = detail.inVehicle;
             entity.vehicleId = detail.vehicleId;
-            entity.nickname = detail.nickname;
-            entity.clanTag = detail.clanTag;
-            entity.publicId = detail.publicId;
+            const auto slot = cachedSlots.find(entity.entityId);
+            if (slot != cachedSlots.end()) {
+                entity.nickname = slot->second.nickname;
+                entity.clanTag = slot->second.clanTag;
+                entity.publicId = slot->second.publicId;
+                entity.nicknameUtf8 = slot->second.nicknameUtf8;
+                entity.clanTagUtf8 = slot->second.clanTagUtf8;
+            }
             entity.isPartyMember = (entity.entityId != localEntityId) &&
                 IsPartyMember(entity.entityId, entity.publicId);
             entity.weaponName = detail.weaponName;
-            // UTF-8 strings are cached inside detailCache when strings change.
-            entity.nicknameUtf8 = detail.nicknameUtf8;
-            entity.clanTagUtf8 = detail.clanTagUtf8;
             entity.weaponNameUtf8 = detail.weaponNameUtf8;
             entity.isManualTeammate = (entity.entityId != localEntityId) &&
                 ConfigInstance.Player.IsManualTeammate(
                     entity.entityId, entity.publicId, entity.nicknameUtf8);
             if (entity.entityId != localEntityId) {
+                entity.isClanMate = localSlot != cachedSlots.end() && !entity.clanTag.empty() &&
+                    entity.clanTag == localSlot->second.clanTag;
                 const auto localDetIt = detailCache.find(localEntityId);
                 if (localDetIt != detailCache.end()) {
-                    if (!entity.clanTag.empty() &&
-                        !localDetIt->second.clanTag.empty() &&
-                        entity.clanTag == localDetIt->second.clanTag) {
-                        entity.isClanMate = true;
-                    }
-                    if (RoleLabel(localDetIt->second.role, localDetIt->second.roleName) == "Police Officer" &&
-                        RoleLabel(entity.role, entity.roleName) == "Police Officer") {
+                    if (RoleIdentity(localDetIt->second.role, localDetIt->second.roleName) == PlayerRole::Cop &&
+                        RoleIdentity(entity.role, entity.roleName) == PlayerRole::Cop) {
                         entity.isPoliceMate = true;
                     }
                 }
@@ -6324,7 +6298,7 @@ static void UpdateInternal()
         for (const auto& e : entities) {
             if (e.entityId == localEntityId) {
                 localClan = e.clanTag;
-                localIsPolice = (RoleLabel(e.role, e.roleName) == "Police Officer");
+                localIsPolice = (RoleIdentity(e.role, e.roleName) == PlayerRole::Cop);
                 break;
             }
         }
@@ -6333,7 +6307,7 @@ static void UpdateInternal()
                 if (e.entityId == localEntityId) continue;
                 if (!localClan.empty() && e.clanTag == localClan)
                     e.isClanMate = true;
-                if (localIsPolice && RoleLabel(e.role, e.roleName) == "Police Officer")
+                if (localIsPolice && RoleIdentity(e.role, e.roleName) == PlayerRole::Cop)
                     e.isPoliceMate = true;
             }
         }
@@ -6573,6 +6547,9 @@ void Update()
         TryLoadBvh(false);
 
         UpdateInternal();
+        const auto battle = cachedBattleModel.load(std::memory_order_relaxed);
+        KillHistory::Observe(battle, g_battleUpdater.load(std::memory_order_relaxed),
+            g_publicIdBattle == battle ? g_localPublicId : 0, TargetProcess.GetPID());
         RefreshTrackedAimKnock();
         PublishSnapshot();
         UpdateLootPreview();
@@ -6645,6 +6622,15 @@ std::string GetLocationId()
 }
 
 void SetReadCatalogEnabled(bool enabled) { readCatalog.store(enabled); }
+void SetKeyDoorVisibility(RobRunWorld::KeyDoorVisibility visibility)
+{
+    g_keyDoorVisibility.store(visibility, std::memory_order_relaxed);
+}
+
+RobRunWorld::KeyDoorVisibility GetKeyDoorVisibility()
+{
+    return g_keyDoorVisibility.load(std::memory_order_relaxed);
+}
 void SetLootPreviewEnabled(bool enabled) { g_lootPreviewEnabled.store(enabled, std::memory_order_relaxed); }
 std::shared_ptr<const LootPreview> GetLootPreview() { return g_publishedLootPreview.load(); }
 void SetGrenadePredictionEnabled(bool enabled) { g_grenadePredictionEnabled.store(enabled); }
@@ -7000,11 +6986,7 @@ bool ResolveViewProjection(Matrix4x4& out, int screenWidth, int screenHeight)
 
 std::string RoleLabel(int role, const std::string& name)
 {
-    if (!name.empty()) return name;
-    if (role == 1257638368) return "Criminal";
-    if (role == 6) return "Hubber";
-    if (role > 0 && role < 100000) return "Role:" + std::to_string(role);
-    return {};
+    return std::string(PlayerRoleName(RoleIdentity(role, name)));
 }
 
 const char* GetViewProjectionSource()

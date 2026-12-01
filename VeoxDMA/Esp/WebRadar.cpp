@@ -8,20 +8,30 @@
 #include "RobRunSDK.h"
 #include "ConfigInstance.h"
 #include "EspDraw.h"
+#include "HouseInfo.h"
+#include <array>
 #include <atomic>
+#include <bcrypt.h>
+#include <chrono>
+#include <condition_variable>
 #include <thread>
 #include <mutex>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+
+#pragma comment(lib, "bcrypt.lib")
 
 namespace WebRadar {
 
@@ -30,9 +40,199 @@ namespace {
 std::atomic<bool> g_serverRunning{ false };
 std::atomic<int> g_activeStreams{ 0 };
 std::thread g_serverThread;
-int g_serverPort = 8888;
+std::atomic<int> g_serverPort{ 8888 };
 std::mutex g_socketMutex;
 SOCKET g_listenSocket = INVALID_SOCKET;
+
+constexpr std::string_view kPasswordPath = "/r/";
+constexpr std::size_t kPasswordBytes = 16;
+struct AccessSettings {
+	bool required = true;
+	std::string password;
+};
+std::mutex g_accessMutex;
+AccessSettings g_access;
+constexpr int kMinHouseRange = 50;
+constexpr int kMaxHouseRange = 1000;
+std::unordered_map<SOCKET, int> g_clients;
+std::array<std::uint64_t, kMaxHouseRange + 1> g_workbenchPollsUntil{};
+std::condition_variable g_clientsClosed;
+
+std::filesystem::path AccessSettingsPath()
+{
+	wchar_t localAppData[MAX_PATH]{};
+	if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localAppData)))
+		return {};
+	return std::filesystem::path(localAppData) / L"VeoxDMA" / L"RobRun" / L"web-radar-access.json";
+}
+
+bool ValidPassword(std::string_view password)
+{
+	return !password.empty() && password.size() <= MaxPasswordLength &&
+		password.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == std::string_view::npos;
+}
+
+std::string GeneratePassword()
+{
+	std::array<UCHAR, kPasswordBytes> bytes{};
+	if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+		return {};
+	constexpr char hex[] = "0123456789abcdef";
+	std::string password;
+	password.reserve(bytes.size() * 2);
+	for (const auto byte : bytes) {
+		password.push_back(hex[byte >> 4]);
+		password.push_back(hex[byte & 0x0f]);
+	}
+	return password;
+}
+
+bool SaveAccessLocked(const AccessSettings& settings)
+{
+	const auto path = AccessSettingsPath();
+	if (path.empty()) return false;
+	std::error_code error;
+	std::filesystem::create_directories(path.parent_path(), error);
+	if (error) return false;
+
+	auto tempPath = path;
+	tempPath += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+	const json data = { { "requirePassword", settings.required }, { "password", settings.password } };
+	std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+	out << data.dump(2);
+	out.close();
+	if (out && MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		return true;
+	std::filesystem::remove(tempPath, error);
+	return false;
+}
+
+bool LoadAccessLocked()
+{
+	if (!g_access.password.empty()) return true;
+	const auto path = AccessSettingsPath();
+	if (path.empty()) return false;
+	{
+		std::ifstream in(path);
+		if (in) {
+			const auto data = json::parse(in, nullptr, false);
+			if (data.is_object() && data.contains("requirePassword") && data["requirePassword"].is_boolean() &&
+				data.contains("password") && data["password"].is_string()) {
+				const auto& password = data["password"].get_ref<const std::string&>();
+				if (ValidPassword(password)) {
+					g_access = { data["requirePassword"].get<bool>(), password };
+					return true;
+				}
+			}
+		}
+	}
+
+	AccessSettings defaults{ true, GeneratePassword() };
+	if (defaults.password.empty() || !SaveAccessLocked(defaults)) return false;
+	g_access = std::move(defaults);
+	return true;
+}
+
+void DisconnectClientsLocked()
+{
+	for (auto& [client, workbenchRange] : g_clients) {
+		workbenchRange = 0;
+		shutdown(client, SD_BOTH);
+	}
+	g_workbenchPollsUntil.fill(0);
+}
+
+bool ApplyAccessLocked(AccessSettings settings)
+{
+	if (!SaveAccessLocked(settings)) return false;
+	g_access = std::move(settings);
+	DisconnectClientsLocked();
+	return true;
+}
+
+int ParseWorkbenchRange(std::string_view query)
+{
+	constexpr std::string_view parameter = "workbenchRange=";
+	while (!query.empty()) {
+		const auto separator = query.find('&');
+		const auto field = query.substr(0, separator);
+		if (field.starts_with(parameter)) {
+			const auto value = field.substr(parameter.size());
+			int range = 0;
+			const char* end = value.data() + value.size();
+			const auto [ptr, error] = std::from_chars(value.data(), end, range);
+			return error == std::errc{} && ptr == end && range >= kMinHouseRange && range <= kMaxHouseRange ? range : 0;
+		}
+		if (separator == std::string_view::npos) break;
+		query.remove_prefix(separator + 1);
+	}
+	return 0;
+}
+
+bool AuthorizeTarget(SOCKET client, std::string_view method, std::string& target, bool& passwordRequired)
+{
+	std::lock_guard<std::mutex> lock(g_accessMutex);
+	passwordRequired = g_access.required;
+	if (passwordRequired) {
+		const std::size_t end = kPasswordPath.size() + g_access.password.size();
+		if (g_access.password.empty() || !target.starts_with(kPasswordPath) || target.size() <= end || target[end] != '/')
+			return false;
+		unsigned difference = 0;
+		for (std::size_t i = 0; i < g_access.password.size(); ++i)
+			difference |= static_cast<unsigned char>(target[kPasswordPath.size() + i] ^ g_access.password[i]);
+		if (difference != 0) return false;
+		target.erase(0, end);
+	}
+
+	const std::string_view request = target;
+	const auto separator = request.find('?');
+	if (method == "GET" && separator != std::string_view::npos) {
+		const auto route = request.substr(0, separator);
+		if (route == "/api/stream" || route == "/api/state") {
+			const int range = ParseWorkbenchRange(request.substr(separator + 1));
+			if (range > 0) {
+				if (route == "/api/stream")
+					g_clients.at(client) = range;
+				else
+					g_workbenchPollsUntil[range] = GetTickCount64() + 2000;
+			}
+		}
+	}
+	return true;
+}
+
+void CloseClient(SOCKET client)
+{
+	{
+		std::lock_guard<std::mutex> lock(g_accessMutex);
+		g_clients.erase(client);
+		closesocket(client);
+	}
+	g_clientsClosed.notify_all();
+}
+
+bool ReadRequestTarget(SOCKET client, std::string& method, std::string& target)
+{
+	char buffer[4096];
+	std::size_t used = 0;
+	const auto deadline = GetTickCount64() + 2000;
+	while (used < sizeof(buffer)) {
+		const auto now = GetTickCount64();
+		if (now >= deadline) return false;
+		const auto remainingMs = static_cast<DWORD>(deadline - now);
+		setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&remainingMs), sizeof(remainingMs));
+		const int read = recv(client, buffer + used, static_cast<int>(sizeof(buffer) - used), 0);
+		if (read <= 0) return false;
+		const char* newline = std::find(buffer + used, buffer + used + read, '\n');
+		used += read;
+		if (newline == buffer + used) continue;
+		std::istringstream line(std::string(buffer, static_cast<std::size_t>(newline - buffer)));
+		std::string protocol, extra;
+		return (line >> method >> target >> protocol) && !(line >> extra) && target.starts_with('/') &&
+			(protocol == "HTTP/1.1" || protocol == "HTTP/1.0");
+	}
+	return false;
+}
 
 // RAM cache for /maps/<filename>
 std::mutex g_mapCacheMutex;
@@ -43,6 +243,7 @@ std::mutex g_stateBuildMutex;
 
 struct LastVehicleDriver {
 	std::int32_t entityId = -1;
+	std::uint64_t publicId = 0;
 	int role = 0;
 	std::string roleName;
 	std::string nicknameUtf8;
@@ -63,9 +264,9 @@ std::uint64_t g_vehMotionSession = 0;
 std::uint64_t g_localPublicId = 0;
 std::uint64_t g_localPubSession = 0;
 
-const void* g_cachedLootWorldPtr = nullptr;
+std::shared_ptr<const RobRunWorld::State> g_cachedLootWorld;
 std::uint64_t g_cachedLootVer = 0;
-json g_cachedLootArray = json::array();
+auto g_cachedLootArray = std::make_shared<const json>(json::array());
 
 void CloseListenSocket()
 {
@@ -144,11 +345,14 @@ Rgb GetInGameMapRoleRgb(int role, const std::string& roleName, bool isTeammate)
 	if (isTeammate)
 		return toRgb(ConfigInstance.Player.TeammateColour);
 	const auto& rcfg = ConfigInstance.Radar;
-	const std::string label = RobRunReader::RoleLabel(role, roleName);
-	if (label == "Criminal") return toRgb(rcfg.MapCriminalColour);
-	if (label == "Police Officer") return toRgb(rcfg.MapPoliceColour);
-	if (label == "Civilian" || label == "Hubber") return toRgb(rcfg.MapCivilianColour);
-	return toRgb(rcfg.MapCriminalColour);
+	using RobRunReader::PlayerRole;
+	const auto identity = RobRunReader::RoleIdentity(role, roleName);
+	if (identity == PlayerRole::Robber) return toRgb(rcfg.MapCriminalColour);
+	if (identity == PlayerRole::Cop) return toRgb(rcfg.MapPoliceColour);
+	if (identity == PlayerRole::Citizen || identity == PlayerRole::Settler || identity == PlayerRole::Hubber) return toRgb(rcfg.MapCivilianColour);
+	if (identity == PlayerRole::Prisoner) return {232, 181, 120};
+	if (identity == PlayerRole::ClanBattleMember) return {192, 165, 235};
+	return {170, 174, 186};
 }
 
 Rgb MuteRoleRgb(Rgb c)
@@ -163,9 +367,10 @@ Rgb MuteRoleRgb(Rgb c)
 int RolePriority(int role, const std::string& roleName, bool isTeammate)
 {
 	if (isTeammate) return 1;
-	const std::string label = RobRunReader::RoleLabel(role, roleName);
-	if (label == "Criminal") return 4;
-	if (label == "Police Officer") return 3;
+	using RobRunReader::PlayerRole;
+	const auto identity = RobRunReader::RoleIdentity(role, roleName);
+	if (identity == PlayerRole::Robber) return 4;
+	if (identity == PlayerRole::Cop) return 3;
 	return 2;
 }
 
@@ -229,6 +434,8 @@ bool IsMapLootKind(RobRunWorld::Kind k)
 	case RobRunWorld::Kind::BuildingLoot:
 	case RobRunWorld::Kind::CashLootNode:
 	case RobRunWorld::Kind::SettlementCash:
+	case RobRunWorld::Kind::CollectionTable:
+	case RobRunWorld::Kind::MoneyWorkbench:
 	case RobRunWorld::Kind::SafeDoor:
 		return true;
 	default:
@@ -282,16 +489,139 @@ bool LookupEmbeddedSprite(const std::string& name, const std::uint8_t*& outPtr, 
 // ---------------------------------------------------------------------------
 // High-Speed Frame JSON Builder (ports Radar.cpp::DrawInGameMapOverlay 1:1)
 // ---------------------------------------------------------------------------
-std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
+struct StateVersions {
+	std::uint64_t loot = 0;
+	std::uint64_t houses = 0;
+};
+
+constexpr auto kStreamInterval = std::chrono::milliseconds(20);
+
+struct StateFrame {
+	std::chrono::steady_clock::time_point expires;
+	StateVersions versions;
+	json state;
+	std::shared_ptr<const json> loot;
+	std::shared_ptr<const json> houses;
+	std::mutex payloadMutex;
+	std::array<std::shared_ptr<const std::string>, 4> payloads;
+};
+
+using StreamFrameCache = std::atomic<std::shared_ptr<StateFrame>>;
+
+json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 {
-	std::lock_guard<std::mutex> lock(g_stateBuildMutex);
+	json houses = json::array();
+	if (!snapshot.radarPlots || !snapshot.radarPlots->valid) return houses;
+	for (const auto& plot : snapshot.radarPlots->plots) {
+		json buildings = json::array();
+		const auto appendBuilding = [&](const RobRunWorld::BuildingInfo& building) {
+			const auto line = HouseInfo::BuildingLine(building);
+			if (line.empty()) return;
+			const auto& filter = ConfigInstance.LootFilter;
+			const auto cargoLabels = [&](const std::vector<RobRunWorld::WorkbenchCargo>& entries) {
+				json cargo = json::array();
+				for (const auto& item : entries)
+					cargo.push_back(HouseInfo::WorkbenchCargoLabel(item, filter));
+				return cargo;
+			};
+			json benches = json::array();
+			for (const auto& bench : building.workbenches) {
+				json plants = json::array();
+				for (const auto& plant : bench.plants)
+					plants.push_back(HouseInfo::PlantLine(plant, filter));
+				benches.push_back({
+					{ "id", bench.entityId },
+					{ "name", HouseInfo::WorkbenchName(bench.kind) },
+					{ "position", bench.hasPosition ? json::array({ bench.position.x, bench.position.y, bench.position.z }) : json(nullptr) },
+					{ "cargo", cargoLabels(bench.cargo) },
+					{ "contentsAvailable", bench.contentsAvailable },
+					{ "readyAtMs", bench.readyAtMs }, { "outputsLeft", bench.outputsLeft },
+					{ "processingCount", bench.processingCount }, { "plants", std::move(plants) },
+					{ "timerObservedAtMs", plot.lastSeen ? bench.timerObservedAtMs : 0 }
+				});
+			}
+			json furniture = json::array();
+			for (const auto& slot : building.furniture) {
+				furniture.push_back({
+					{ "line", HouseInfo::FurnitureLine(slot, filter) },
+					{ "showCargo", slot.shelving && slot.occupied },
+					{ "contentsAvailable", slot.contentsAvailable },
+					{ "cargo", cargoLabels(slot.cargo) }
+				});
+			}
+			json money = nullptr;
+			if (building.moneyTable) {
+				const auto& table = *building.moneyTable;
+				money = {
+					{ "id", table.entityId }, { "name", "Money Table" }, { "isMoneyTable", true },
+					{ "position", table.hasPosition ? json::array({table.position.x, table.position.y, table.position.z}) : json(nullptr) },
+					{ "amounts", HouseInfo::MoneyAmounts(table) }, { "counters", HouseInfo::CounterSummary(table) },
+					{ "status", table.readyAtMs ? "" : HouseInfo::MoneyStatus(table, 0) }, { "readyAtMs", table.readyAtMs },
+					{ "timerObservedAtMs", plot.lastSeen ? table.timerObservedAtMs : 0 }
+				};
+			}
+			buildings.push_back({
+				{ "line", line }, { "raided", building.isRaided }, { "noFuses", building.isFusesEmpty },
+				{ "isWorkbenchRoom", building.isWorkbenchRoom },
+				{ "workbenchesUnavailable", building.workbenchesUnavailable }, { "workbenches", std::move(benches) },
+				{ "furnitureUnavailable", building.furnitureUnavailable }, { "furniture", std::move(furniture) },
+				{ "furnitureSummary", HouseInfo::FurnitureSummary(building, filter) }, { "moneyTable", std::move(money) }
+			});
+		};
+		appendBuilding(plot.mainBuilding);
+		appendBuilding(plot.compoundWall);
+		for (const auto& building : plot.outbuildings) appendBuilding(building);
+		const auto defense = HouseInfo::SummarizeDefense(plot);
+		houses.push_back({
+			{ "id", plot.plotId }, { "slot", plot.slotIndex }, { "owner", HouseInfo::OwnerLabel(plot, snapshot.entities) },
+			{ "position", { plot.position.x, plot.position.y, plot.position.z } },
+			{ "raided", defense.raided }, { "noFuses", defense.noFuses }, { "raidLocked", defense.raidLocked },
+			{ "defenseAvailable", defense.available }, { "lastSeen", plot.lastSeen }, { "observedAtMs", plot.observedAtMs },
+			{ "doorsOpen", defense.doorsOpen }, { "doorCount", defense.doorCount },
+			{ "workbenchesScanned", plot.workbenchesScanned }, { "workbenchesUnavailable", plot.workbenchesUnavailable },
+			{ "buildings", std::move(buildings) }
+		});
+	}
+	return houses;
+}
+
+void AddHouseState(StateFrame& frame, const RobRunReader::Snapshot* snapshot)
+{
+	const auto& cfg = ConfigInstance.World;
+	frame.state["houseInfo"] = {
+		{ "enabled", cfg.Enabled && cfg.HouseEsp },
+		{ "range", std::clamp(cfg.HouseMaxDistance, kMinHouseRange, kMaxHouseRange) },
+		{ "detailedLabels", cfg.ShowWorkbenchLabels }, { "contents", cfg.ShowWorkbenchContents },
+		{ "fontSize", std::clamp(cfg.FontSize, 1, 24) },
+		{ "globalRange", ConfigInstance.LootFilter.GlobalMaxDistance },
+		{ "nowMs", GetTickCount64() },
+		{ "session", snapshot ? snapshot->sessionGeneration : 0 }
+	};
+
+	static std::shared_ptr<const RobRunWorld::PlotState> cachedPlots;
+	static auto houses = std::make_shared<const json>(json::array());
+	static std::uint64_t version = 0;
+	const auto plots = snapshot ? snapshot->radarPlots : nullptr;
+	if (plots != cachedPlots) {
+		houses = std::make_shared<const json>(plots ? BuildHousePlots(*snapshot) : json::array());
+		cachedPlots = plots;
+		++version;
+	}
+	frame.houses = houses;
+	frame.versions.houses = version;
+}
+
+std::shared_ptr<StateFrame> BuildStateFrame(std::chrono::steady_clock::time_point expires)
+{
 
 	const auto snapshot = RobRunReader::GetSnapshot();
 	const std::string loc = RobRunReader::GetLocationId();
 	const auto& cfg = ConfigInstance.Radar;
 	const auto& pcfg = ConfigInstance.Player;
 
-	json j;
+	auto frame = std::make_shared<StateFrame>();
+	frame->expires = expires;
+	auto& j = frame->state;
 	j["status"] = "ok";
 	j["locationId"] = loc;
 
@@ -323,6 +653,7 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 
 	j["defaults"] = {
 		{ "players", cfg.InGameMapPlayers },
+		{ "teammates", !pcfg.HideTeammates },
 		{ "vehicles", cfg.InGameMapVehicles },
 		{ "names", cfg.InGameMapPlayerNames },
 		{ "bags", cfg.InGameMapDroppedBags },
@@ -389,11 +720,13 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 			g_vehMotionSession = snapshot->sessionGeneration;
 			g_vehMotion.clear();
 		}
+		std::unordered_set<std::uint64_t> teammatePublicIds;
 		for (const auto& ent : snapshot->entities) {
-			if (ent.entityId == localId && ent.publicId > 0) {
+			if (ent.publicId == 0) continue;
+			if (ent.entityId == localId)
 				g_localPublicId = ent.publicId;
-				break;
-			}
+			else if (ent.IsTeammate())
+				teammatePublicIds.insert(ent.publicId);
 		}
 
 		struct MapVehicle {
@@ -431,11 +764,22 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 			bool occupied = false;
 			bool localOccupied = false;
 			bool isPolice = false;
+			bool hasTeammate = false;
+			bool hasOtherPlayer = false;
 			int priority = 0;
 			Rgb color{ 210, 216, 224 };
 			Vector3 driverPos{};
 			bool hasDriverPos = false;
 			std::vector<std::string> occupantNames;
+			std::vector<std::string> otherNames;
+		};
+		const auto joinNames = [](const std::vector<std::string>& names) {
+			std::string joined;
+			for (const auto& name : names) {
+				if (!joined.empty()) joined += ", ";
+				joined += name;
+			}
+			return joined;
 		};
 		std::vector<VehicleOccupantInfo> vehOcc(vehCount);
 		std::vector<int> playerMatchedVeh(snapshot->entities.size(), -1);
@@ -449,7 +793,6 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 
 				const bool isLocal = (ent.entityId == localId);
 				const bool isTeammate = ent.IsTeammate();
-				if (!isLocal && pcfg.HideTeammates && isTeammate) continue;
 
 				int matchedIdx = -1;
 				if (ent.vehicleId > 0) {
@@ -482,13 +825,18 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 						occ.localOccupied = true;
 						g_lastVehDriver.erase(mapVehicles[static_cast<std::size_t>(matchedIdx)].id);
 					} else {
-						if (!ent.nicknameUtf8.empty())
+						occ.hasTeammate |= isTeammate;
+						occ.hasOtherPlayer |= !isTeammate;
+						if (!ent.nicknameUtf8.empty()) {
 							occ.occupantNames.push_back(ent.nicknameUtf8);
+							if (!isTeammate)
+								occ.otherNames.push_back(ent.nicknameUtf8);
+						}
 						const int prio = RolePriority(ent.role, ent.roleName, isTeammate);
 						if (!occ.occupied || prio > occ.priority) {
 							occ.occupied = true;
 							occ.priority = prio;
-							occ.isPolice = (RobRunReader::RoleLabel(ent.role, ent.roleName) == "Police Officer");
+							occ.isPolice = (RobRunReader::RoleIdentity(ent.role, ent.roleName) == RobRunReader::PlayerRole::Cop);
 							occ.color = GetInGameMapRoleRgb(ent.role, ent.roleName, isTeammate);
 							if (std::isfinite(ent.position.x) && std::isfinite(ent.position.z)) {
 								occ.driverPos = ent.position;
@@ -496,10 +844,10 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 							}
 							auto& ld = g_lastVehDriver[mapVehicles[static_cast<std::size_t>(matchedIdx)].id];
 							ld.entityId = ent.entityId;
+							ld.publicId = ent.publicId;
 							ld.role = ent.role;
 							ld.roleName = ent.roleName;
-							if (!ent.nicknameUtf8.empty())
-								ld.nicknameUtf8 = ent.nicknameUtf8;
+							ld.nicknameUtf8 = ent.nicknameUtf8;
 							ld.isTeammate = isTeammate;
 							ld.stampMs = vehNowMs;
 						}
@@ -555,10 +903,7 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 				vehRgb = { 70, 225, 90 };
 			} else if (occ.occupied) {
 				vehRgb = occ.color;
-				for (std::size_t ni = 0; ni < occ.occupantNames.size(); ++ni) {
-					if (ni > 0) label += ", ";
-					label += occ.occupantNames[ni];
-				}
+				label = joinNames(occ.occupantNames);
 			} else if (activeRemoteVeh) {
 				if (remembered) {
 					vehRgb = GetInGameMapRoleRgb(remembered->role, remembered->roleName, remembered->isTeammate);
@@ -583,8 +928,8 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 
 			const bool isPoliceVeh =
 				(occ.occupied && occ.isPolice) ||
-				(!occ.occupied && remembered && RobRunReader::RoleLabel(remembered->role, remembered->roleName) == "Police Officer") ||
-				(!occ.occupied && !remembered && !mv.ownerRoleName.empty() && RobRunReader::RoleLabel(0, mv.ownerRoleName) == "Police Officer");
+				(!occ.occupied && remembered && RobRunReader::RoleIdentity(remembered->role, remembered->roleName) == RobRunReader::PlayerRole::Cop) ||
+				(!occ.occupied && !remembered && !mv.ownerRoleName.empty() && RobRunReader::RoleIdentity(0, mv.ownerRoleName) == RobRunReader::PlayerRole::Cop);
 
 			// Always keep police cars in their configured police car color (even when teammates/local are Police Officers)
 			if (isPoliceVeh && mv.kind != RobRunWorld::Kind::Helicopter) {
@@ -601,7 +946,7 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 				? "helicopter"
 				: (isPoliceVeh ? "police_car" : "car");
 
-			vehiclesOut.push_back({
+			json vehicle = {
 				{ "id", mv.id },
 				{ "x", vehWorldPos.x },
 				{ "z", vehWorldPos.z },
@@ -609,7 +954,31 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 				{ "color", RgbHex(vehRgb.r, vehRgb.g, vehRgb.b) },
 				{ "label", label },
 				{ "occupied", occ.occupied || occ.localOccupied }
-			});
+			};
+			const bool teammateDriver = remembered && remembered->isTeammate;
+			const bool rememberedOwnsVehicle = teammateDriver &&
+				(mv.ownerPublicId && remembered->publicId ? mv.ownerPublicId == remembered->publicId :
+					!mv.ownerNicknameUtf8.empty() && mv.ownerNicknameUtf8 == remembered->nicknameUtf8);
+			const bool teammateOwner = teammatePublicIds.contains(mv.ownerPublicId) || rememberedOwnsVehicle;
+			if (occ.hasTeammate || teammateDriver || teammateOwner) {
+				const bool hideTint = occ.occupied ? !occ.hasOtherPlayer : teammateDriver || (!remembered && teammateOwner);
+				const bool ownedByLocal = g_localPublicId > 0 && mv.ownerPublicId == g_localPublicId;
+				std::string filteredLabel;
+				if (occ.occupied) {
+					filteredLabel = joinNames(occ.otherNames);
+				} else if (!isOwnVeh) {
+					if (remembered && !teammateDriver)
+						filteredLabel = remembered->nicknameUtf8;
+					if (filteredLabel.empty() && !teammateOwner)
+						filteredLabel = mv.ownerNicknameUtf8;
+				}
+				vehicle["withoutTeammates"] = {
+					{ "label", filteredLabel },
+					{ "color", hideTint ? (ownedByLocal ? "#46e15a" : "#d2d8e0") : RgbHex(vehRgb.r, vehRgb.g, vehRgb.b) },
+					{ "sprite", hideTint && mv.kind != RobRunWorld::Kind::Helicopter ? "car" : sprite }
+				};
+			}
+			vehiclesOut.push_back(std::move(vehicle));
 		}
 
 		// Players
@@ -620,7 +989,6 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 
 			const bool isLocal = (ent.entityId == localId);
 			const bool isTeammate = ent.IsTeammate();
-			if (!isLocal && pcfg.HideTeammates && isTeammate) continue;
 
 			float entYaw = ent.yaw;
 			const float lookHorizSq = ent.lookDirection.x * ent.lookDirection.x + ent.lookDirection.z * ent.lookDirection.z;
@@ -637,6 +1005,7 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 			playersOut.push_back({
 				{ "id", ent.entityId },
 				{ "name", ent.nicknameUtf8 },
+				{ "heldItem", ent.weaponNameUtf8 },
 				{ "isLocal", isLocal },
 				{ "isTeammate", isTeammate },
 				{ "roleLabel", RobRunReader::RoleLabel(ent.role, ent.roleName) },
@@ -650,20 +1019,18 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 			});
 		}
 
-		// Rebuild cached loot array ONLY when snapshot->world pointer changes
-		const void* curWorldPtr = (haveWorld) ? static_cast<const void*>(snapshot->world.get()) : nullptr;
-		if (curWorldPtr != g_cachedLootWorldPtr) {
-			g_cachedLootWorldPtr = curWorldPtr;
-			++g_cachedLootVer;
-			g_cachedLootArray = json::array();
+		// Retain the last world snapshot so its address cannot be reused while cached.
+		const auto world = haveWorld ? snapshot->world : nullptr;
+		if (world != g_cachedLootWorld) {
+			json loot = json::array();
 
-			if (haveWorld) {
+			if (world) {
 				const auto& lf = ConfigInstance.LootFilter;
-				for (const auto& we : snapshot->world->entities) {
+				for (const auto& we : world->entities) {
 					if (!std::isfinite(we.position.x) || !std::isfinite(we.position.z)) continue;
 
 					if (we.kind == RobRunWorld::Kind::DroppedBag) {
-						g_cachedLootArray.push_back({
+						loot.push_back({
 							{ "cat", "bag" },
 							{ "sprite", "dropped_bag" },
 							{ "tier", 0 },
@@ -683,7 +1050,7 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 						const int tier = ResolveItemRarityTier(we, def);
 						const int effTier = (tier > 0) ? tier : 1;
 						const bool isCargoCash = (we.kind == RobRunWorld::Kind::CargoCash);
-						g_cachedLootArray.push_back({
+						loot.push_back({
 							{ "cat", "cargo" },
 							{ "sprite", isCargoCash ? "cash" : "cargo" },
 							{ "tier", effTier },
@@ -697,8 +1064,11 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 
 					if (IsMapLootKind(we.kind)) {
 						const LootFilter::ItemDef* def = lf.FindItemForEntity(we.kind, we.label);
+						const bool isMoneyTable = we.kind == RobRunWorld::Kind::MoneyWorkbench ||
+							we.kind == RobRunWorld::Kind::CollectionTable;
+						if (isMoneyTable && !we.hasCashAmount) continue;
 						const bool isCash = (we.kind == RobRunWorld::Kind::CashLootNode ||
-											 we.kind == RobRunWorld::Kind::SettlementCash);
+											 we.kind == RobRunWorld::Kind::SettlementCash || isMoneyTable);
 						const bool isSafe = (we.kind == RobRunWorld::Kind::SafeDoor);
 						const int tier = ResolveItemRarityTier(we, def);
 						const bool isCatalogVal = def && def->category == LootFilter::Category::Valuables;
@@ -728,7 +1098,7 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 							}
 						}
 
-						g_cachedLootArray.push_back({
+						json marker = {
 							{ "cat", "loot" },
 							{ "sprite", sprite },
 							{ "tier", effTier },
@@ -736,10 +1106,16 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 							{ "color", (isCash || isSafe) ? std::string(fallbackHex) : MapRarityHex(tier, fallbackHex) },
 							{ "x", we.position.x },
 							{ "z", we.position.z }
-						});
+						};
+						if (isMoneyTable)
+							marker["cashAmount"] = we.cashAmount;
+						loot.push_back(std::move(marker));
 					}
 				}
 			}
+			g_cachedLootArray = std::make_shared<const json>(std::move(loot));
+			g_cachedLootWorld = world;
+			++g_cachedLootVer;
 		}
 	}
 
@@ -768,6 +1144,7 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 			}
 			for (const auto& kv : g_lastVehDriver) {
 				if (nowMs - kv.second.stampMs > kLastDriverMaxAgeMs) continue;
+				if (pcfg.HideTeammates && kv.second.isTeammate) continue;
 				if (auto* h = findOrAddHint(kv.first)) {
 					h->entityId = kv.second.entityId;
 					h->role = kv.second.role;
@@ -780,6 +1157,10 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 			{ "police", rc.police },
 			{ "civilian", rc.civilian },
 			{ "criminal", rc.criminal },
+			{ "settler", rc.settler },
+			{ "clanBattleMember", rc.clanBattleMember },
+			{ "prisoner", rc.prisoner },
+			{ "hubber", rc.hubber },
 			{ "unknown", rc.unknown },
 			{ "total", rc.total }
 		};
@@ -799,32 +1180,121 @@ std::string BuildStateJson(bool forceIncludeLoot, std::uint64_t& clientLootVer)
 
 	j["players"] = std::move(playersOut);
 	j["vehicles"] = std::move(vehiclesOut);
+	j["doors"] = json::array();
+	if (snapshot && snapshot->world && snapshot->world->valid) {
+		const auto visibility = RobRunReader::GetKeyDoorVisibility();
+		const auto nowMs = GetTickCount64();
+		for (const auto& door : snapshot->world->keyDoors) {
+			if (!visibility.Shows(door.group))
+				continue;
+			const auto status = snapshot->world->KeyDoorMapStatusAt(door, nowMs);
+			const auto label = Esp::KeyDoorMarkerLabel(door, status, nowMs);
+			const auto colourHex = [](ImU32 colour) {
+				return RgbHex((colour >> IM_COL32_R_SHIFT) & 0xFF,
+					(colour >> IM_COL32_G_SHIFT) & 0xFF, (colour >> IM_COL32_B_SHIFT) & 0xFF);
+			};
+			json marker = {
+				{ "id", door.entityId },
+				{ "name", door.name },
+				{ "status", RobRunWorld::KeyDoorStatusText(status) },
+				{ "label", label.text },
+				{ "color", colourHex(Esp::KeyDoorStatusColour(status)) },
+				{ "x", door.position.x },
+				{ "z", door.position.z }
+			};
+			if (label.statusLength != 0) {
+				marker["labelAccent"] = {
+					{ "text", label.text.substr(label.statusOffset, label.statusLength) },
+					{ "color", colourHex(label.statusColour) }
+				};
+			}
+			j["doors"].push_back(std::move(marker));
+		}
+	}
 	j["lootVer"] = g_cachedLootVer;
-	if (forceIncludeLoot || clientLootVer != g_cachedLootVer) {
-		j["loot"] = g_cachedLootArray;
-		clientLootVer = g_cachedLootVer;
+	frame->loot = g_cachedLootArray;
+	frame->versions.loot = g_cachedLootVer;
+	AddHouseState(*frame, snapshot.get());
+	return frame;
+}
+
+std::shared_ptr<StateFrame> GetStateFrame(StreamFrameCache* streamCache, bool full)
+{
+	std::shared_ptr<StateFrame> previous;
+	const auto now = std::chrono::steady_clock::now();
+	if (streamCache) {
+		previous = streamCache->load();
+		if (previous && now < previous->expires)
+			return previous;
+	}
+	std::unique_lock<std::mutex> lock(g_stateBuildMutex, std::defer_lock);
+	if (!full && previous && now < previous->expires + kStreamInterval) {
+		// An existing stream may use the last complete frame while another
+		// client builds the next one. Limit reuse to one extra interval.
+		if (!lock.try_lock())
+			return streamCache->load();
+	} else {
+		lock.lock();
 	}
 
-	return j.dump(-1, ' ', false, json::error_handler_t::replace);
+	const auto buildTime = std::chrono::steady_clock::now();
+	if (!streamCache)
+		return BuildStateFrame(buildTime);
+	auto current = streamCache->load();
+	if (current && buildTime < current->expires)
+		return current;
+
+	auto frame = BuildStateFrame(buildTime + kStreamInterval);
+	streamCache->store(frame);
+	// The old frame can contain large JSON trees. Release it after the mutex.
+	lock.unlock();
+	return frame;
+}
+
+std::shared_ptr<const std::string> GetStatePayload(StreamFrameCache* streamCache, bool full, StateVersions& seen)
+{
+	const auto frame = GetStateFrame(streamCache, full);
+	const bool includeLoot = full || seen.loot != frame->versions.loot;
+	const bool includeHouses = full || seen.houses != frame->versions.houses;
+	const unsigned slot = (includeLoot ? 1u : 0u) | (includeHouses ? 2u : 0u);
+	std::lock_guard<std::mutex> lock(frame->payloadMutex);
+	auto& payload = frame->payloads[slot];
+	if (!payload) {
+		const auto dump = [](const json& state) {
+			return std::make_shared<const std::string>(state.dump(-1, ' ', false, json::error_handler_t::replace));
+		};
+		if (slot == 0) {
+			payload = dump(frame->state);
+		} else {
+			json state = frame->state;
+			if (includeLoot)
+				state["loot"] = *frame->loot;
+			if (includeHouses)
+				state["houses"] = *frame->houses;
+			payload = dump(state);
+		}
+	}
+	seen = frame->versions;
+	return payload;
 }
 
 // ---------------------------------------------------------------------------
 // Dedicated SSE Stream Handler (50 Hz zero-overhead push over 1 TCP socket)
 // ---------------------------------------------------------------------------
-void RunSseClient(SOCKET client)
+void RunSseClient(SOCKET client, std::shared_ptr<StreamFrameCache> streamCache)
 {
 	struct Guard {
 		SOCKET s;
 		~Guard() {
-			closesocket(s);
 			g_activeStreams.fetch_sub(1, std::memory_order_relaxed);
+			CloseClient(s);
 		}
 	} guard{ client };
 
 	const std::string header =
 		"HTTP/1.1 200 OK\r\n"
 		"Content-Type: text/event-stream; charset=utf-8\r\n"
-		"Cache-Control: no-cache, no-transform\r\n"
+		"Cache-Control: no-store, no-transform\r\n"
 		"Connection: keep-alive\r\n"
 		"Access-Control-Allow-Origin: *\r\n"
 		"X-Accel-Buffering: no\r\n\r\n";
@@ -832,18 +1302,18 @@ void RunSseClient(SOCKET client)
 	if (!SendAll(client, header.data(), header.size()))
 		return;
 
-	std::uint64_t clientLootVer = 0;
+	StateVersions versions;
 	bool firstFrame = true;
 
 	while (g_serverRunning.load(std::memory_order_relaxed)) {
 		try {
-			std::string payload = BuildStateJson(firstFrame, clientLootVer);
+			const auto payload = GetStatePayload(streamCache.get(), firstFrame, versions);
 			firstFrame = false;
 
 			std::string frame;
-			frame.reserve(payload.size() + 8);
+			frame.reserve(payload->size() + 8);
 			frame.append("data: ");
-			frame.append(payload);
+			frame.append(*payload);
 			frame.append("\n\n");
 
 			if (!SendAll(client, frame.data(), frame.size()))
@@ -851,7 +1321,7 @@ void RunSseClient(SOCKET client)
 		} catch (...) {
 			break;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(20)); // 50 Hz
+		std::this_thread::sleep_for(kStreamInterval);
 	}
 }
 
@@ -860,6 +1330,7 @@ void RunSseClient(SOCKET client)
 // ---------------------------------------------------------------------------
 void RunServerLoop(int port)
 {
+	const auto streamCache = std::make_shared<StreamFrameCache>();
 	WSADATA wsaData{};
 	if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
 		g_serverRunning.store(false);
@@ -930,26 +1401,31 @@ void RunServerLoop(int port)
 		SOCKET client = accept(activeListen, (sockaddr*)&clientAddr, &clientAddrLen);
 		if (client == INVALID_SOCKET) continue;
 
+		bool authorized = false;
 		try {
+			{
+				std::lock_guard<std::mutex> lock(g_accessMutex);
+				if (!g_serverRunning.load()) {
+					closesocket(client);
+					continue;
+				}
+				g_clients.emplace(client, 0);
+			}
+
 			// Disable Nagle's algorithm so small state frames flush immediately
 			int nodelay = 1;
 			setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
 
 			DWORD timeoutMs = 2000;
-			setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
 			setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
 
-			char reqBuf[4096] = {};
-			int bytesRead = recv(client, reqBuf, sizeof(reqBuf) - 1, 0);
-			if (bytesRead <= 0) {
-				closesocket(client);
+			std::string method, path;
+			bool passwordRequired = true;
+			authorized = ReadRequestTarget(client, method, path) && AuthorizeTarget(client, method, path, passwordRequired);
+			if (!authorized) {
+				CloseClient(client);
 				continue;
 			}
-
-			std::string request(reqBuf, bytesRead);
-			std::istringstream reqStream(request);
-			std::string method, path, proto;
-			reqStream >> method >> path >> proto;
 
 			if (method == "OPTIONS") {
 				const std::string resp =
@@ -960,7 +1436,7 @@ void RunServerLoop(int port)
 					"Content-Length: 0\r\n"
 					"Connection: close\r\n\r\n";
 				SendAll(client, resp.data(), resp.size());
-				closesocket(client);
+				CloseClient(client);
 				continue;
 			}
 
@@ -971,6 +1447,8 @@ void RunServerLoop(int port)
 					"HTTP/1.1 200 OK\r\n"
 					"Content-Type: text/html; charset=utf-8\r\n"
 					"Content-Length: " + std::to_string(body.size()) + "\r\n"
+					"Cache-Control: no-store\r\n"
+					"Referrer-Policy: no-referrer\r\n"
 					"Access-Control-Allow-Origin: *\r\n"
 					"Connection: close\r\n\r\n";
 				if (SendAll(client, header.data(), header.size()))
@@ -980,7 +1458,12 @@ void RunServerLoop(int port)
 			else if (path.rfind("/api/stream", 0) == 0) {
 				if (g_activeStreams.load(std::memory_order_relaxed) < 8) {
 					g_activeStreams.fetch_add(1, std::memory_order_relaxed);
-					std::thread(RunSseClient, client).detach();
+					try {
+					std::thread(RunSseClient, client, streamCache).detach();
+					} catch (...) {
+						g_activeStreams.fetch_sub(1, std::memory_order_relaxed);
+						throw;
+					}
 					continue; // ownership transferred to SSE thread
 				} else {
 					const std::string busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -989,16 +1472,17 @@ void RunServerLoop(int port)
 			}
 			// One-shot / fallback JSON state
 			else if (path.rfind("/api/state", 0) == 0) {
-				std::uint64_t dummyVer = 0;
-				const std::string body = BuildStateJson(true, dummyVer);
+				StateVersions versions;
+				const auto body = GetStatePayload(nullptr, true, versions);
 				const std::string header =
 					"HTTP/1.1 200 OK\r\n"
 					"Content-Type: application/json; charset=utf-8\r\n"
-					"Content-Length: " + std::to_string(body.size()) + "\r\n"
+					"Content-Length: " + std::to_string(body->size()) + "\r\n"
+					"Cache-Control: no-store\r\n"
 					"Access-Control-Allow-Origin: *\r\n"
 					"Connection: close\r\n\r\n";
 				if (SendAll(client, header.data(), header.size()))
-					SendAll(client, body.data(), body.size());
+					SendAll(client, body->data(), body->size());
 			}
 			// Embedded 2-pass map sprites (/sprites/<name>.png)
 			else if (path.rfind("/sprites/", 0) == 0) {
@@ -1012,7 +1496,7 @@ void RunServerLoop(int port)
 						"HTTP/1.1 200 OK\r\n"
 						"Content-Type: image/png\r\n"
 						"Content-Length: " + std::to_string(sz) + "\r\n"
-						"Cache-Control: public, max-age=86400\r\n"
+						+ (passwordRequired ? "Cache-Control: no-store\r\n" : "Cache-Control: public, max-age=86400\r\n") +
 						"Access-Control-Allow-Origin: *\r\n"
 						"Connection: close\r\n\r\n";
 					if (SendAll(client, header.data(), header.size()))
@@ -1044,6 +1528,7 @@ void RunServerLoop(int port)
 					"HTTP/1.1 200 OK\r\n"
 					"Content-Type: application/json\r\n"
 					"Content-Length: " + std::to_string(body.size()) + "\r\n"
+					"Cache-Control: no-store\r\n"
 					"Access-Control-Allow-Origin: *\r\n"
 					"Connection: close\r\n\r\n";
 				if (SendAll(client, header.data(), header.size()))
@@ -1091,6 +1576,7 @@ void RunServerLoop(int port)
 					"HTTP/1.1 200 OK\r\n"
 					"Content-Type: application/json\r\n"
 					"Content-Length: " + std::to_string(body.size()) + "\r\n"
+					"Cache-Control: no-store\r\n"
 					"Access-Control-Allow-Origin: *\r\n"
 					"Connection: close\r\n\r\n";
 				if (SendAll(client, header.data(), header.size()))
@@ -1146,7 +1632,7 @@ void RunServerLoop(int port)
 						"HTTP/1.1 200 OK\r\n"
 						"Content-Type: image/png\r\n"
 						"Content-Length: " + std::to_string(data->size()) + "\r\n"
-						"Cache-Control: public, max-age=3600\r\n"
+					+ (passwordRequired ? "Cache-Control: no-store\r\n" : "Cache-Control: public, max-age=3600\r\n") +
 						"Access-Control-Allow-Origin: *\r\n"
 						"Connection: close\r\n\r\n";
 					if (SendAll(client, header.data(), header.size()))
@@ -1160,14 +1646,18 @@ void RunServerLoop(int port)
 				SendAll(client, nf.data(), nf.size());
 			}
 		} catch (...) {
-			const std::string errResp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-			SendAll(client, errResp.data(), errResp.size());
+			if (authorized) {
+				constexpr std::string_view error = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+				SendAll(client, error.data(), error.size());
+			}
 		}
 
-		closesocket(client);
+		CloseClient(client);
 	}
 
 	CloseListenSocket();
+	std::unique_lock<std::mutex> lock(g_accessMutex);
+	g_clientsClosed.wait(lock, [] { return g_clients.empty(); });
 }
 
 } // namespace
@@ -1181,6 +1671,13 @@ void Init()
 
 bool Start(int port)
 {
+	{
+		std::lock_guard<std::mutex> lock(g_accessMutex);
+		if (!LoadAccessLocked()) {
+			std::fputs("[WebRadar] Could not initialize password settings.\n", stderr);
+			return false;
+		}
+	}
 	Stop();
 	if (port <= 0 || port > 65535) port = 8888;
 	g_serverPort = port;
@@ -1193,12 +1690,12 @@ void Stop()
 {
 	g_serverRunning.store(false);
 	CloseListenSocket();
+	{
+		std::lock_guard<std::mutex> lock(g_accessMutex);
+		DisconnectClientsLocked();
+	}
 	if (g_serverThread.joinable()) {
 		g_serverThread.join();
-	}
-	// Give detached SSE stream threads a brief window to notice g_serverRunning == false
-	for (int i = 0; i < 20 && g_activeStreams.load(std::memory_order_relaxed) > 0; ++i) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
 	}
 }
 
@@ -1209,21 +1706,76 @@ bool IsRunning()
 
 int GetPort()
 {
-	return g_serverPort;
+	return g_serverPort.load();
+}
+
+bool RequiresPassword()
+{
+	std::lock_guard<std::mutex> lock(g_accessMutex);
+	return g_access.required;
+}
+
+bool SetPasswordRequired(bool required)
+{
+	std::lock_guard<std::mutex> lock(g_accessMutex);
+	if (!LoadAccessLocked()) return false;
+	return g_access.required == required || ApplyAccessLocked({ required, g_access.password });
+}
+
+std::string GetPassword()
+{
+	std::lock_guard<std::mutex> lock(g_accessMutex);
+	LoadAccessLocked();
+	return g_access.password;
+}
+
+PasswordSaveResult SetPassword(std::string_view password)
+{
+	if (!ValidPassword(password)) return PasswordSaveResult::Invalid;
+	std::lock_guard<std::mutex> lock(g_accessMutex);
+	LoadAccessLocked();
+	if (g_access.password == password || ApplyAccessLocked({ g_access.required, std::string(password) }))
+		return PasswordSaveResult::Saved;
+	return PasswordSaveResult::Failed;
+}
+
+bool RandomizePassword()
+{
+	std::lock_guard<std::mutex> lock(g_accessMutex);
+	if (!LoadAccessLocked()) return false;
+	auto password = GeneratePassword();
+	return !password.empty() && password != g_access.password &&
+		ApplyAccessLocked({ g_access.required, std::move(password) });
+}
+
+int RequestedWorkbenchRange()
+{
+	std::lock_guard<std::mutex> lock(g_accessMutex);
+	int range = 0;
+	for (const auto& client : g_clients)
+		range = std::max(range, client.second);
+	const auto now = GetTickCount64();
+	for (int i = kMaxHouseRange; i > range; --i) {
+		if (g_workbenchPollsUntil[i] > now) return i;
+	}
+	return range;
 }
 
 std::string GetUrl()
 {
-	return "http://localhost:" + std::to_string(g_serverPort);
+	std::lock_guard<std::mutex> lock(g_accessMutex);
+	const auto base = "http://localhost:" + std::to_string(GetPort());
+	if (!g_access.required) return base;
+	if (g_access.password.empty()) return {};
+	return base + std::string(kPasswordPath) + g_access.password + "/";
 }
 
 void OpenInBrowser()
 {
-	if (!IsRunning()) {
-		Start(ConfigInstance.Radar.WebRadarPort);
-	}
+	if (!IsRunning() && !Start(ConfigInstance.Radar.WebRadarPort)) return;
 	const std::string url = GetUrl();
-	ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+	if (!url.empty())
+		ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 } // namespace WebRadar

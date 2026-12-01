@@ -13,31 +13,14 @@ enum class RoleBucket {
 	Police,
 	Civilian,
 	Criminal,
+	Settler,
+	ClanBattleMember,
+	Prisoner,
+	Hubber,
 	Unknown
 };
 
 namespace detail {
-
-inline bool ContainsInsensitive(std::string_view haystack, std::string_view needle)
-{
-	if (needle.empty() || haystack.size() < needle.size())
-		return false;
-	const std::size_t limit = haystack.size() - needle.size();
-	for (std::size_t i = 0; i <= limit; ++i) {
-		bool match = true;
-		for (std::size_t j = 0; j < needle.size(); ++j) {
-			const unsigned char hc = static_cast<unsigned char>(haystack[i + j]);
-			const unsigned char nc = static_cast<unsigned char>(needle[j]);
-			if (std::tolower(hc) != std::tolower(nc)) {
-				match = false;
-				break;
-			}
-		}
-		if (match)
-			return true;
-	}
-	return false;
-}
 
 inline bool WithinRadius300m(const Vector3& a, const Vector3& b)
 {
@@ -52,48 +35,29 @@ inline bool WithinRadius300m(const Vector3& a, const Vector3& b)
 
 } // namespace detail
 
-// Case-insensitive, substring-based role classifier shared by the in-game map
-// overlay and the web radar so both surfaces always agree.
 inline RoleBucket ClassifyRole(int role, std::string_view roleName)
 {
-	if (roleName.empty()) {
-		if (role == 1257638368) return RoleBucket::Criminal;
-		if (role == 6)          return RoleBucket::Civilian; // Hubber
-		return RoleBucket::Unknown;
+	using RobRunReader::PlayerRole;
+	switch (RobRunReader::RoleIdentity(role, roleName)) {
+	case PlayerRole::Cop: return RoleBucket::Police;
+	case PlayerRole::Citizen: return RoleBucket::Civilian;
+	case PlayerRole::Robber: return RoleBucket::Criminal;
+	case PlayerRole::Settler: return RoleBucket::Settler;
+	case PlayerRole::ClanBattleMember: return RoleBucket::ClanBattleMember;
+	case PlayerRole::Prisoner: return RoleBucket::Prisoner;
+	case PlayerRole::Hubber: return RoleBucket::Hubber;
+	default: return RoleBucket::Unknown;
 	}
-
-	if (detail::ContainsInsensitive(roleName, "police") ||
-		detail::ContainsInsensitive(roleName, "cop") ||
-		detail::ContainsInsensitive(roleName, "officer") ||
-		detail::ContainsInsensitive(roleName, "law"))
-	{
-		return RoleBucket::Police;
-	}
-
-	if (detail::ContainsInsensitive(roleName, "criminal") ||
-		detail::ContainsInsensitive(roleName, "gang") ||
-		detail::ContainsInsensitive(roleName, "mafia") ||
-		detail::ContainsInsensitive(roleName, "cartel") ||
-		detail::ContainsInsensitive(roleName, "convict"))
-	{
-		return RoleBucket::Criminal;
-	}
-
-	if (detail::ContainsInsensitive(roleName, "civilian") ||
-		detail::ContainsInsensitive(roleName, "citizen") ||
-		detail::ContainsInsensitive(roleName, "hubber") ||
-		detail::ContainsInsensitive(roleName, "worker"))
-	{
-		return RoleBucket::Civilian;
-	}
-
-	return RoleBucket::Unknown;
 }
 
 struct RoleCounts {
 	int police = 0;
 	int civilian = 0;
 	int criminal = 0;
+	int settler = 0;
+	int clanBattleMember = 0;
+	int prisoner = 0;
+	int hubber = 0;
 	int unknown = 0;
 	int total = 0;
 };
@@ -123,6 +87,10 @@ inline RoleCounts CountRoles(
 		case RoleBucket::Police:   ++out.police;   break;
 		case RoleBucket::Civilian: ++out.civilian; break;
 		case RoleBucket::Criminal: ++out.criminal; break;
+		case RoleBucket::Settler: ++out.settler; break;
+		case RoleBucket::ClanBattleMember: ++out.clanBattleMember; break;
+		case RoleBucket::Prisoner: ++out.prisoner; break;
+		case RoleBucket::Hubber: ++out.hubber; break;
 		case RoleBucket::Unknown:
 		default:                   ++out.unknown;  break;
 		}
@@ -232,7 +200,8 @@ inline RoleCounts CountRoles(
 		}
 	}
 
-	out.total = out.police + out.civilian + out.criminal + out.unknown;
+	out.total = out.police + out.civilian + out.criminal + out.settler + out.clanBattleMember +
+		out.prisoner + out.hubber + out.unknown;
 	return out;
 }
 

@@ -1148,14 +1148,16 @@ void Memory::CloseScatterHandle(VMMDLL_SCATTER_HANDLE handle)
 
 void Memory::AddScatterReadRequest(VMMDLL_SCATTER_HANDLE handle, uint64_t address, void* buffer, size_t size)
 {
-	if (!handle || !buffer || !size)
+	PrepareScatterRead(handle, address, size, buffer, nullptr);
+}
+
+void Memory::PrepareScatterRead(VMMDLL_SCATTER_HANDLE handle, uint64_t address, size_t size, void* buffer, DWORD* bytesRead)
+{
+	if (!handle || !buffer || !size || size > MAXDWORD)
 		return;
 	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF))
 		return;
-	if (!VMMDLL_Scatter_PrepareEx(handle, address, size, (PBYTE)buffer, NULL))
-	{
-		//	LOG("[!] Failed to prepare scatter read at 0x%p\n", address);
-	}
+	VMMDLL_Scatter_PrepareEx(handle, address, static_cast<DWORD>(size), static_cast<PBYTE>(buffer), bytesRead);
 }
 
 bool Memory::AddScatterWriteRequest(VMMDLL_SCATTER_HANDLE handle, uint64_t address, void* buffer, size_t size)

@@ -56,6 +56,9 @@
     <ClCompile Include="SDK\RobRunMemory.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="SDK\KillHistory.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="SDK\RobRunCamera.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -235,6 +238,9 @@
     <ClInclude Include="SDK\RobRunMemory.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="SDK\KillHistory.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="SDK\RobRunCamera.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -242,6 +248,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="SDK\WorldEntities.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SDK\PlayerRoles.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="SDK\GrenadePrediction.h">

@@ -16,7 +16,8 @@ inline std::string FormatCash(int amount)
 {
 	std::string s = std::to_string(amount);
 	int n = (int)s.length() - 3;
-	while (n > 0) {
+	const int firstDigit = amount < 0 ? 1 : 0;
+	while (n > firstDigit) {
 		s.insert(n, ",");
 		n -= 3;
 	}

@@ -4,6 +4,7 @@
 #include "RobRunReader.h"
 #include "RobRunMemory.h"
 #include "EspDraw.h"
+#include "RoleCounts.h"
 #include "WeaponSprites.h"
 #include "CharacterMesh.h"
 #include "DebugLog.h"
@@ -31,6 +32,54 @@ static bool Project(const Matrix4x4& viewProjection, const Vector3& world,
 		return false;
 	out = ImVec2(screen.x, screen.y);
 	return true;
+}
+
+static bool ProjectAimLine(const Matrix4x4& vp, const Vector3& start, const Vector3& end,
+	int width, int height, ImVec2& screenStart, ImVec2& screenEnd)
+{
+	struct ClipPoint { double x, y, w; };
+	const auto toClip = [&vp](const Vector3& point) {
+		const auto component = [&](int column) {
+			return double(point.x) * vp.matrix[0][column] +
+				double(point.y) * vp.matrix[1][column] +
+				double(point.z) * vp.matrix[2][column] + vp.matrix[3][column];
+		};
+		return ClipPoint{ component(0), component(1), component(3) };
+	};
+	const ClipPoint a = toClip(start);
+	const ClipPoint b = toClip(end);
+
+	// Clip before the perspective divide so a line pointing through the camera
+	// can still draw its visible portion. Use the same near depth as WorldToScreen.
+	constexpr double nearDepth = 0.05;
+	const double startDistances[] = { a.w - nearDepth, a.w + a.x, a.w - a.x, a.w + a.y, a.w - a.y };
+	const double endDistances[] = { b.w - nearDepth, b.w + b.x, b.w - b.x, b.w + b.y, b.w - b.y };
+	double enter = 0.0;
+	double exit = 1.0;
+	for (int i = 0; i < IM_ARRAYSIZE(startDistances); ++i) {
+		const double from = startDistances[i];
+		const double to = endDistances[i];
+		if (!std::isfinite(from) || !std::isfinite(to) || (from < 0.0 && to < 0.0))
+			return false;
+		if (from < 0.0)
+			enter = std::max(enter, from / (from - to));
+		else if (to < 0.0)
+			exit = std::min(exit, from / (from - to));
+	}
+	if (enter >= exit)
+		return false;
+
+	const auto toScreen = [&](double t) {
+		const double w = std::lerp(a.w, b.w, t);
+		const double x = std::clamp(std::lerp(a.x, b.x, t) / w, -1.0, 1.0);
+		const double y = std::clamp(std::lerp(a.y, b.y, t) / w, -1.0, 1.0);
+		return ImVec2(float(width * (1.0 + x) * 0.5), float(height * (1.0 - y) * 0.5));
+	};
+	screenStart = toScreen(enter);
+	screenEnd = toScreen(exit);
+	return std::isfinite(screenStart.x) && std::isfinite(screenStart.y) &&
+		std::isfinite(screenEnd.x) && std::isfinite(screenEnd.y) &&
+		(screenStart.x != screenEnd.x || screenStart.y != screenEnd.y);
 }
 
 static bool ProjectWithRadius(const Matrix4x4& vp, const Vector3& world, float worldRadius,
@@ -77,6 +126,50 @@ static bool ProjectWithRadius(const Matrix4x4& vp, const Vector3& world, float w
 
 using Skeleton::IsValidBone;
 using Skeleton::IsValidBoneSegment;
+
+static Vector3 PlayerHeadPosition(const RobRunReader::EntityData& ent, float maxBoneDist)
+{
+	const Vector3& root = ent.position;
+	if (ent.bonePoints.hasHead && IsValidBone(ent.bonePoints.head, root, maxBoneDist))
+		return ent.bonePoints.head;
+	return Vector3(root.x, root.y + (ent.inVehicle ? 1.12f : 1.70f), root.z);
+}
+
+static void DrawPlayerAimLine(ImDrawList* dl, const Matrix4x4& vp, int width, int height,
+	const RobRunReader::EntityData& ent, const PlayerConfig& cfg, float maxBoneDist, float alpha)
+{
+	const D2D1::ColorF* colour = nullptr;
+	switch (Esp::ClassifyRole(ent.role, ent.roleName)) {
+	case Esp::RoleBucket::Criminal:
+		if (cfg.AimLinesCriminals) colour = &cfg.CriminalColour;
+		break;
+	case Esp::RoleBucket::Police:
+		if (cfg.AimLinesPolice) colour = &cfg.PoliceColour;
+		break;
+	case Esp::RoleBucket::Civilian:
+	case Esp::RoleBucket::Settler:
+	case Esp::RoleBucket::Hubber:
+		if (cfg.AimLinesCivilians) colour = &cfg.CivilianColour;
+		break;
+	case Esp::RoleBucket::Unknown:
+	case Esp::RoleBucket::Prisoner:
+	case Esp::RoleBucket::ClanBattleMember:
+		break;
+	}
+	if (!colour)
+		return;
+
+	Vector3 direction = ent.lookDirection;
+	const float length = direction.Length();
+	if (!std::isfinite(length) || length < 0.001f)
+		return;
+
+	const Vector3 start = PlayerHeadPosition(ent, maxBoneDist);
+	const Vector3 end = start + direction * (float(cfg.AimLineLength) / length);
+	ImVec2 screenStart{}, screenEnd{};
+	if (ProjectAimLine(vp, start, end, width, height, screenStart, screenEnd))
+		dl->AddLine(screenStart, screenEnd, Esp::ScaleAlpha(Esp::D2DColorToImU32(*colour), alpha), 1.5f);
+}
 
 static void DrawCapsuleSegment(ImDrawList* dl, const Matrix4x4& vp, int screenW, int screenH,
 	const Vector3& a, float radiusA, const Vector3& b, float radiusB,
@@ -760,12 +853,13 @@ void DrawPlayers()
 			dl->AddLine(origin, snapTarget, snapCol, 1.2f);
 		}
 
+		if (pcfg.AimLines)
+			DrawPlayerAimLine(dl, viewProjection, screenW, screenH, ent, pcfg, maxBoneDist, alphaMult);
+
 		// --- head dot ---
 		if (pcfg.HeadDot)
 		{
-			Vector3 headPos = ent.bonePoints.hasHead && IsValidBone(ent.bonePoints.head, entPos, maxBoneDist)
-				? ent.bonePoints.head
-				: Vector3(entPos.x, entPos.y + (ent.inVehicle ? 1.12f : 1.70f), entPos.z);
+			const Vector3 headPos = PlayerHeadPosition(ent, maxBoneDist);
 
 			ImVec2 headScreen{};
 			if (Project(viewProjection, headPos, screenW, screenH, headScreen))
@@ -815,15 +909,17 @@ void DrawPlayers()
 		// Resolve role color once — used for name and role tag
 		const std::string roleLabel =
 			RobRunReader::RoleLabel(ent.role, ent.roleName);
+		using RobRunReader::PlayerRole;
+		const auto role = RobRunReader::RoleIdentity(ent.role, ent.roleName);
 		ImU32 roleBasedCol = nameCol;
 		if (!isTeammate && pcfg.NameByRole && !roleLabel.empty()) {
-			if (roleLabel == "Criminal")
+			if (role == PlayerRole::Robber)
 				roleBasedCol = Esp::D2DColorToImU32(pcfg.CriminalColour);
-			else if (roleLabel == "Police Officer")
+			else if (role == PlayerRole::Cop)
 				roleBasedCol = Esp::D2DColorToImU32(pcfg.PoliceColour);
-			else if (roleLabel == "Civilian")
+			else if (role == PlayerRole::Citizen || role == PlayerRole::Settler)
 				roleBasedCol = Esp::D2DColorToImU32(pcfg.CivilianColour);
-			else if (roleLabel == "Hubber")
+			else if (role == PlayerRole::Hubber)
 				roleBasedCol = Esp::D2DColorToImU32(pcfg.HubberColour);
 			if (alphaMult < 1.f)
 				roleBasedCol = Esp::ScaleAlpha(roleBasedCol, alphaMult);
@@ -940,13 +1036,13 @@ void DrawPlayers()
 		{
 			ImU32 roleTextCol = roleCol;
 			if (pcfg.ExpRoleColors && !roleLabel.empty()) {
-				if (roleLabel == "Criminal")
+				if (role == PlayerRole::Robber)
 					roleTextCol = Esp::D2DColorToImU32(pcfg.CriminalColour);
-				else if (roleLabel == "Police Officer")
+				else if (role == PlayerRole::Cop)
 					roleTextCol = Esp::D2DColorToImU32(pcfg.PoliceColour);
-				else if (roleLabel == "Civilian")
+				else if (role == PlayerRole::Citizen || role == PlayerRole::Settler)
 					roleTextCol = Esp::D2DColorToImU32(pcfg.CivilianColour);
-				else if (roleLabel == "Hubber")
+				else if (role == PlayerRole::Hubber)
 					roleTextCol = Esp::D2DColorToImU32(pcfg.HubberColour);
 				if (alphaMult < 1.f)
 					roleTextCol = Esp::ScaleAlpha(roleTextCol, alphaMult);
@@ -955,7 +1051,7 @@ void DrawPlayers()
 				stateSegs.push_back({ "[" + roleLabel + "]", roleTextCol });
 		}
 		if (pcfg.ShowBagValueTag && ent.bagValue > 0) {
-			const char* bagTag = (ent.role != 0 && ent.roleName == "Police Officer")
+			const char* bagTag = role == PlayerRole::Cop
 				? "CBAG" : "RBAG";
 			stateSegs.push_back({ "[" + std::string(bagTag) + ":$"
 				+ std::to_string(ent.bagValue) + "]",
@@ -1052,25 +1148,32 @@ void DrawPlayers()
 		ImGui::PopStyleColor(4);
 	}
 
-	// Wallet / bag value HUD. Values are read by the inventory worker once a
-	// second, so this window only formats the published state. Suppressed in
-	// battle mode so only player ESP remains on screen.
-	if (pcfg.ExpMoneyHud && !ConfigInstance.Overlay.BattleMode &&
-		snapshot->inventory && snapshot->inventory->valid)
-	{
-		const auto& inv = *snapshot->inventory;
-		ImGui::SetNextWindowPos(ImVec2(20.f, 106.f), ImGuiCond_FirstUseEver);
-		ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(26, 28, 34, 235));
-		ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 200, 75, 210));
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.f);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f, 8.f));
+	} catch (const std::exception& e) {
+		DLOG("DrawPlayers EXCEPTION #%d: %s", drawCount, e.what());
+	} catch (...) {
+		DLOG("DrawPlayers UNKNOWN EXCEPTION #%d", drawCount);
+	}
+}
 
-		ImGui::Begin("##MoneyCountHud", nullptr,
-			ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
-			ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
-			ImGuiWindowFlags_NoNav);
+void DrawMoneyHud(const RobRunReader::Snapshot* snapshot)
+{
+	const auto& overlay = ConfigInstance.Overlay;
+	if (!ConfigInstance.Player.ExpMoneyHud ||
+		(overlay.BattleMode && !overlay.BattleModeKeepMoneyHud) ||
+		!snapshot || !snapshot->battleModel || !snapshot->battleEntities)
+		return;
 
+	ImGui::SetNextWindowPos(ImVec2(20.f, 106.f), ImGuiCond_FirstUseEver);
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(26, 28, 34, 235));
+	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 200, 75, 210));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f, 8.f));
+
+	if (ImGui::Begin("##MoneyCountHud", nullptr,
+		ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+		ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
+		ImGuiWindowFlags_NoNav)) {
 		ImDrawList* hudDl = ImGui::GetWindowDrawList();
 		ImFont* hudFont = ImGui::GetFont();
 		const float hudFontSize = ImGui::GetFontSize();
@@ -1086,26 +1189,34 @@ void DrawPlayers()
 			ImGui::Dummy(sz);
 		};
 
-		drawHudLine(IM_COL32(255, 214, 76, 255), "COINS : $%d", inv.coins);
-		if (inv.cryptoCoins > 0)
-			drawHudLine(IM_COL32(115, 224, 255, 255), "CRYPTO : %d", inv.cryptoCoins);
-		drawHudLine(IM_COL32(153, 245, 166, 255),
-			"BAG VALUE : $%d (Cash $%d / Items $%d)",
-			inv.inventoryTotalValue, inv.inventoryCashValue, inv.inventoryItemsValue);
-		if (inv.equipValue > 0 || inv.vehicleTotalValue > 0)
+		const auto* inventory = snapshot->inventory.get();
+		if (inventory && inventory->coinsValid)
+			drawHudLine(IM_COL32(255, 214, 76, 255), "COINS : $%s",
+				FormatCash(inventory->coins).c_str());
+		else
+			drawHudLine(IM_COL32(191, 209, 235, 255), "COINS : Unavailable");
+		if (inventory && inventory->cryptoCoins > 0)
+			drawHudLine(IM_COL32(115, 224, 255, 255), "CRYPTO : %s",
+				FormatCash(inventory->cryptoCoins).c_str());
+		if (inventory && inventory->bagValuesPartial)
+			drawHudLine(IM_COL32(153, 245, 166, 255), "BAG VALUE : $%s known",
+				FormatCash(inventory->inventoryTotalValue).c_str());
+		else if (inventory && inventory->bagValuesValid)
+			drawHudLine(IM_COL32(153, 245, 166, 255),
+				"BAG VALUE : %s$%s (Cash $%s / Items %s$%s)",
+				inventory->bagValuesEstimated ? "~" : "", FormatCash(inventory->inventoryTotalValue).c_str(),
+				FormatCash(inventory->inventoryCashValue).c_str(),
+				inventory->bagValuesEstimated ? "~" : "", FormatCash(inventory->inventoryItemsValue).c_str());
+		else
+			drawHudLine(IM_COL32(191, 209, 235, 255), "BAG VALUE : Unavailable");
+		if (inventory && (inventory->equipValue > 0 || inventory->vehicleTotalValue > 0))
 			drawHudLine(IM_COL32(191, 209, 235, 255),
-				"EQUIP : $%d  |  VEH : $%d", inv.equipValue, inv.vehicleTotalValue);
-
-		ImGui::End();
-		ImGui::PopStyleVar(3);
-		ImGui::PopStyleColor(2);
+				"EQUIP : $%s  |  VEH : $%s", FormatCash(inventory->equipValue).c_str(),
+				FormatCash(inventory->vehicleTotalValue).c_str());
 	}
-
-	} catch (const std::exception& e) {
-		DLOG("DrawPlayers EXCEPTION #%d: %s", drawCount, e.what());
-	} catch (...) {
-		DLOG("DrawPlayers UNKNOWN EXCEPTION #%d", drawCount);
-	}
+	ImGui::End();
+	ImGui::PopStyleVar(3);
+	ImGui::PopStyleColor(2);
 }
 
 static struct {

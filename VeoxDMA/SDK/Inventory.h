@@ -52,9 +52,10 @@ struct State {
     int baseLines = 0;
     int backpackLines = 0;
     int activeLines = 0;
-    // Wallet and bag value. Coins come from BattleModel.CoinsModel and
-    // CryptoCoinsModel; the bag values from BattleCharacterModel's
-    // RobberInventoryCost block.
+    bool bagValuesValid = false;
+    bool bagValuesEstimated = false;
+    bool bagValuesPartial = false;
+    bool coinsValid = false;
     std::int32_t coins = 0;
     std::int32_t cryptoCoins = 0;
     std::int32_t inventoryTotalValue = 0;
@@ -80,12 +81,13 @@ DecodedSlot DecodeSlot(std::uint32_t raw);
 // Reads the local character's CharacterInventoryModel. `readCatalog` performs
 // a one-off, bounded class-name scan; leave it off for per-frame calls.
 // `battleModel` supplies the wallet (CoinsModel / CryptoCoinsModel) and may be
-// zero when only the inventory grid is wanted.
+// zero when only the inventory grid is wanted. Wallet data can be available
+// even when the method returns false because the inventory grid was unreadable.
 bool Read(std::uintptr_t battleModel, std::uintptr_t localCharacterModel,
     State& out, bool readCatalog = false);
 
-// Resolves Models.ReferencesProject.Descriptions.Inventory.
-// InventoryItemDescriptions and enumerates its item list.
+// Returns the game's item definitions in packed slot index order.
+bool ReadItemDescriptions(std::vector<std::uintptr_t>& out);
 bool ReadCatalog(std::vector<ItemDefinition>& out);
 
 } // namespace RobRunInventory

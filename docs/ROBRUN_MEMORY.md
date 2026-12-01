@@ -269,14 +269,13 @@ clanWrapper     = Q(slotData + 0x38)
 clanString      = Q(clanWrapper + 0x18)
 ```
 
-The reader identifies a slot model by class name. A model reads its direct
-nickname at `+0x20`; a direct data object uses the legacy `+0x30` / `+0x38`
-wrappers. Each candidate is validated as an `Il2CppString` before it is
-accepted.
+The roster reader identifies a slot model by class name and reads its direct
+nickname at `+0x20`. It looks up the clan tag, IDs, and any legacy data nickname
+in the slot data's runtime field metadata. It handles both scalar and wrapped
+IDs and validates strings before accepting them.
 
 Implementation: `RobRunReader::ReadSlotString`,
-`RobRunReader::IsSlotModel`, `RobRunReader::SlotDataOf`,
-`RobRunReader::ReadSlotIdentity`.
+`RobRunReader::ReadSlotIdentity`, `RobRunReader::RefreshSlotRoster`.
 
 ---
 
@@ -871,9 +870,10 @@ invocation path. The overlay is read-only and does not call them.
 ## Read consistency and session recovery
 
 - Require exact-byte reads; discard partial reads.
-- The PE fingerprint (`TimeDateStamp` + `SizeOfImage`) is the hard gate.
-  Accessor-byte signatures are advisory: a mismatch is surfaced but does not
-  force repeated re-resolution on its own.
+- Attach checks the loaded GameAssembly PE fingerprint (`TimeDateStamp` +
+  `SizeOfImage`) and warns if it is unexpected or unavailable. A readable
+  mismatch allows best-effort session revalidation. Repeated unreadable
+  headers trigger cache recovery. Accessor-byte signatures are advisory.
 - Validate class pointers, scene roots, dictionary versions and native
   Transform identities.
 - Static pointer chains use `Memory::Read` (VMM data cache, `dwFlags = 0`).

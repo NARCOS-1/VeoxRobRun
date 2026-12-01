@@ -199,6 +199,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     </ClCompile>
     <ClCompile Include="SDK\Il2Cpp.cpp" />
     <ClCompile Include="SDK\RobRunMemory.cpp" />
+    <ClCompile Include="SDK\KillHistory.cpp" />
     <ClCompile Include="SDK\RobRunCamera.cpp" />
     <ClCompile Include="SDK\Inventory.cpp" />
     <ClCompile Include="SDK\WorldEntities.cpp" />
@@ -274,6 +275,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClInclude Include="Esp\PlayerEsp.h" />
     <ClInclude Include="Esp\Radar.h" />
     <ClInclude Include="Esp\WebRadar.h" />
+    <ClInclude Include="Esp\HouseInfo.h" />
     <ClInclude Include="Esp\WeaponSprites.h" />
     <ClInclude Include="Esp\IconSprites.h" />
     <ClInclude Include="Esp\WorldEsp.h" />
@@ -295,9 +297,11 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClInclude Include="SDK\RobRunReader.h" />
     <ClInclude Include="SDK\Il2Cpp.h" />
     <ClInclude Include="SDK\RobRunMemory.h" />
+    <ClInclude Include="SDK\KillHistory.h" />
     <ClInclude Include="SDK\RobRunCamera.h" />
     <ClInclude Include="SDK\Inventory.h" />
     <ClInclude Include="SDK\WorldEntities.h" />
+    <ClInclude Include="SDK\PlayerRoles.h" />
     <ClInclude Include="SDK\GrenadePrediction.h" />
     <ClInclude Include="SDK\SkinChanger.h" />
     <ClInclude Include="SDK\FovChanger.h" />

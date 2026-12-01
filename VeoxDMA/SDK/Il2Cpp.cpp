@@ -100,9 +100,7 @@ struct SectionRange {
     std::uint32_t size = 0;
 };
 
-// Reads a PE section header from the live module. Only the fields needed to
-// scan code are returned; the header was already validated by
-// VerifyFingerprint before this path is used.
+// Reads the PE section fields needed to scan code from the live module.
 bool ReadSection(const char* wanted, SectionRange& out)
 {
     const std::uintptr_t base = gaBase.load(std::memory_order_acquire);
@@ -270,32 +268,36 @@ std::uintptr_t Base()
     return gaBase.load(std::memory_order_acquire);
 }
 
-bool VerifyFingerprint()
+BuildFingerprint VerifyFingerprint(std::uintptr_t gameAssemblyBase)
 {
-    const std::uintptr_t base = gaBase.load(std::memory_order_acquire);
-    if (!base) return false;
-    std::uint32_t lfanew = 0;
-    if (!ReadBytes(base + 0x3C, &lfanew, sizeof(lfanew)) || lfanew == 0 || lfanew > 0x1000) {
-        DLOG("Fingerprint: PE header read failed (lfanew=0x%x)", lfanew);
-        return false;
+    IMAGE_DOS_HEADER dos{};
+    if (!ReadBytes(gameAssemblyBase, &dos, sizeof(dos)) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew < static_cast<LONG>(sizeof(dos)) || dos.e_lfanew > 0x1000)
+        return BuildFingerprint::Unavailable;
+
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadBytes(gameAssemblyBase + dos.e_lfanew, &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE)
+        return BuildFingerprint::Unavailable;
+
+    if (nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return BuildFingerprint::Mismatch;
+
+    struct PeFingerprint {
+        std::uint32_t timestamp;
+        std::uint32_t sizeOfImage;
+    };
+    constexpr PeFingerprint supportedBuilds[] = {
+        { rr::kPeTimestamp, rr::kPeSizeOfImage }, // Build 27059819
+        { 0x6B00114Du, 0x0904F000u },            // Build 26549963
+    };
+    for (const auto& build : supportedBuilds) {
+        if (nt.FileHeader.TimeDateStamp == build.timestamp &&
+            nt.OptionalHeader.SizeOfImage == build.sizeOfImage)
+            return BuildFingerprint::Match;
     }
-    const std::uintptr_t nt = base + lfanew;
-    std::uint32_t signature = 0;
-    if (!ReadBytes(nt, &signature, sizeof(signature)) || signature != 0x00004550u) {
-        DLOG("Fingerprint: PE signature mismatch (got 0x%x)", signature);
-        return false;
-    }
-    std::uint32_t sizeOfImage = 0;
-    if (!ReadBytes(nt + 0x50, &sizeOfImage, sizeof(sizeOfImage))) {
-        DLOG("Fingerprint: SizeOfImage read failed");
-        return false;
-    }
-    if (sizeOfImage != rr::kPeSizeOfImage) {
-        DLOG("Fingerprint: SizeOfImage mismatch (got 0x%x, expected 0x%x)",
-             sizeOfImage, (unsigned)rr::kPeSizeOfImage);
-        return false;
-    }
-    return true;
+    return BuildFingerprint::Mismatch;
 }
 
 namespace {

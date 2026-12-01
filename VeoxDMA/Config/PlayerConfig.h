@@ -236,6 +236,15 @@ public:
 	int SnaplineOrigin = 0; // 0 = Bottom Center, 1 = Screen Center, 2 = Top Center
 	D2D1::ColorF SnaplineColour = Colour(255, 255, 255);
 
+	static constexpr int MinAimLineLength = 1;
+	static constexpr int MaxAimLineLength = 25;
+	static constexpr int DefaultAimLineLength = 5;
+	bool AimLines = false;
+	bool AimLinesCriminals = true;
+	bool AimLinesPolice = true;
+	bool AimLinesCivilians = true;
+	int AimLineLength = DefaultAimLineLength;
+
 	// Off-Screen Directional Indicator Arrows
 	bool OffscreenArrows = false;
 	float OffscreenRadius = 350.f;
@@ -352,6 +361,11 @@ public:
         j[ConfigName][LIT("Snaplines")] = Snaplines;
         j[ConfigName][LIT("SnaplineOrigin")] = SnaplineOrigin;
         ToJsonColour(&j, LIT("SnaplineColour"), &SnaplineColour);
+        j[ConfigName][LIT("AimLines")] = AimLines;
+        j[ConfigName][LIT("AimLinesCriminals")] = AimLinesCriminals;
+        j[ConfigName][LIT("AimLinesPolice")] = AimLinesPolice;
+        j[ConfigName][LIT("AimLinesCivilians")] = AimLinesCivilians;
+        j[ConfigName][LIT("AimLineLength")] = AimLineLength;
         j[ConfigName][LIT("OffscreenArrows")] = OffscreenArrows;
         j[ConfigName][LIT("OffscreenRadius")] = OffscreenRadius;
         ToJsonColour(&j, LIT("OffscreenColour"), &OffscreenColour);
@@ -382,6 +396,15 @@ public:
         const json empty = json::object();
         const auto& settings = j.contains(ConfigName) ? j[ConfigName] : empty;
         EspEnabled = settings.value(LIT("EspEnabled"), true);
+        AimLines = settings.value(LIT("AimLines"), false);
+        AimLinesCriminals = settings.value(LIT("AimLinesCriminals"), true);
+        AimLinesPolice = settings.value(LIT("AimLinesPolice"), true);
+        AimLinesCivilians = settings.value(LIT("AimLinesCivilians"), true);
+        const auto aimLineLength = settings.find(LIT("AimLineLength"));
+        AimLineLength = aimLineLength != settings.end() && aimLineLength->is_number()
+            ? static_cast<int>(std::clamp(aimLineLength->get<double>(),
+                double(MinAimLineLength), double(MaxAimLineLength)))
+            : DefaultAimLineLength;
         ShowPlayerName = settings.value(LIT("ShowPlayerName"), true);
         ShowClanTag = settings.value(LIT("ShowClanTag"), true);
         ShowOffscreenDistance = settings.value(LIT("ShowOffscreenDistance"), true);

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "EspDraw.h"
+#include "../SDK/WorldEntities.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -58,11 +59,8 @@ ImU32 D2DColorToImU32(const D2D1::ColorF& c)
 		(int)(c.a * 255.f));
 }
 
-void DrawOutlinedText(ImDrawList* dl, const ImVec2& pos, ImU32 col,
-	ImFont* font, float size, const char* text)
+static void DrawTextOutline(ImDrawList* dl, const ImVec2& p, ImFont* font, float size, const char* text)
 {
-	if (!text || !text[0] || !font) return;
-	const ImVec2 p = Snap(pos);
 	// Fuser-safe dark charcoal (pure black gets luma-keyed to transparent on DMA fusers).
 	// Full 8-direction outline keeps text crisp and readable over bright map terrain.
 	const ImU32 outline = IM_COL32(26, 28, 32, 245);
@@ -74,7 +72,83 @@ void DrawOutlinedText(ImDrawList* dl, const ImVec2& pos, ImU32 col,
 	dl->AddText(font, size, ImVec2(p.x + 1.f, p.y - 1.f), outline, text);
 	dl->AddText(font, size, ImVec2(p.x - 1.f, p.y + 1.f), outline, text);
 	dl->AddText(font, size, ImVec2(p.x + 1.f, p.y + 1.f), outline, text);
+}
+
+void DrawOutlinedText(ImDrawList* dl, const ImVec2& pos, ImU32 col,
+	ImFont* font, float size, const char* text)
+{
+	if (!text || !text[0] || !font) return;
+	const ImVec2 p = Snap(pos);
+	DrawTextOutline(dl, p, font, size, text);
 	dl->AddText(font, size, p, col, text);
+}
+
+ImU32 KeyDoorStatusColour(RobRunWorld::KeyDoorStatus status)
+{
+	switch (status) {
+	case RobRunWorld::KeyDoorStatus::Unlocked: return IM_COL32(105, 242, 150, 255);
+	case RobRunWorld::KeyDoorStatus::Locked:   return IM_COL32(255, 103, 103, 255);
+	default:                                  return IM_COL32(173, 178, 189, 255);
+	}
+}
+
+KeyDoorLabel KeyDoorMarkerLabel(const RobRunWorld::KeyDoor& door, RobRunWorld::KeyDoorStatus status,
+	std::optional<std::uint64_t> mapTimeMs)
+{
+	KeyDoorLabel label{ door.name };
+	auto& text = label.text;
+	if (!mapTimeMs || status != RobRunWorld::KeyDoorStatus::Unknown) {
+		text += " - ";
+		text += RobRunWorld::KeyDoorStatusText(status);
+		return label;
+	}
+
+	text += " (?) - ";
+	if (door.lastSeenMs == 0) {
+		text += "Never seen";
+		return label;
+	}
+
+	const auto seconds = (*mapTimeMs - std::min(*mapTimeMs, door.lastSeenMs)) / 1000;
+	text += "Last seen ";
+	label.statusOffset = text.size();
+	text += RobRunWorld::KeyDoorStatusText(door.lastSeenStatus);
+	label.statusLength = text.size() - label.statusOffset;
+	label.statusColour = KeyDoorStatusColour(door.lastSeenStatus);
+	text += ' ';
+	if (seconds >= 3600)
+		text += std::to_string(seconds / 3600) + "h ";
+	if (seconds >= 60)
+		text += std::to_string(seconds / 60 % 60) + "m ";
+	text += std::to_string(seconds % 60) + "s ago";
+	return label;
+}
+
+void DrawKeyDoorMarker(ImDrawList* dl, const ImVec2& position, ImFont* font,
+	float size, const KeyDoorLabel& label, RobRunWorld::KeyDoorStatus status)
+{
+	if (!font) return;
+	const auto colour = KeyDoorStatusColour(status);
+	const float radius = size * 0.23f;
+	const char* text = label.text.c_str();
+	const float width = font->CalcTextSizeA(size, FLT_MAX, 0.f, text).x;
+	dl->AddCircleFilled(position, radius + 1.f, IM_COL32(26, 28, 32, 245));
+	dl->AddCircleFilled(position, radius, colour);
+	const ImVec2 textPosition(position.x - width * 0.5f, position.y - radius - size - 2.f);
+	if (label.statusLength == 0) {
+		DrawOutlinedText(dl, textPosition, colour, font, size, text);
+		return;
+	}
+
+	const ImVec2 origin = Snap(textPosition);
+	const char* statusStart = text + label.statusOffset;
+	const char* statusEnd = statusStart + label.statusLength;
+	DrawTextOutline(dl, origin, font, size, text);
+	dl->AddText(font, size, origin, colour, text, statusStart);
+	dl->AddText(font, size, ImVec2(origin.x + font->CalcTextSizeA(size, FLT_MAX, 0.f, text, statusStart).x, origin.y),
+		label.statusColour, statusStart, statusEnd);
+	dl->AddText(font, size, ImVec2(origin.x + font->CalcTextSizeA(size, FLT_MAX, 0.f, text, statusEnd).x, origin.y),
+		colour, statusEnd);
 }
 
 void DrawFullBox(ImDrawList* dl, const ImVec2& mn, const ImVec2& mx,

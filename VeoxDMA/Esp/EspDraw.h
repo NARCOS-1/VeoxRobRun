@@ -6,7 +6,16 @@
 #include "ImGUI/imgui.h"
 #include "Misc/Vector.h"
 #include <d2d1.h>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <string>
+
+namespace RobRunWorld {
+struct KeyDoor;
+enum class KeyDoorStatus;
+}
 
 namespace Esp {
 
@@ -44,6 +53,19 @@ struct LabelStack {
 // on top of bright textures. `pos` is the top-left; the function pixel-snaps.
 void DrawOutlinedText(ImDrawList* dl, const ImVec2& pos, ImU32 col,
 	ImFont* font, float size, const char* text);
+
+ImU32 KeyDoorStatusColour(RobRunWorld::KeyDoorStatus status);
+struct KeyDoorLabel {
+	std::string text;
+	std::size_t statusOffset = 0;
+	std::size_t statusLength = 0;
+	ImU32 statusColour = 0;
+};
+
+KeyDoorLabel KeyDoorMarkerLabel(const RobRunWorld::KeyDoor& door, RobRunWorld::KeyDoorStatus status,
+	std::optional<std::uint64_t> mapTimeMs = std::nullopt);
+void DrawKeyDoorMarker(ImDrawList* dl, const ImVec2& position, ImFont* font,
+	float size, const KeyDoorLabel& label, RobRunWorld::KeyDoorStatus status);
 
 // Full-outline box with optional 1-px black backing outline.
 void DrawFullBox(ImDrawList* dl, const ImVec2& mn, const ImVec2& mx,

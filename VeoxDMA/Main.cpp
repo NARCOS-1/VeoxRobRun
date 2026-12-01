@@ -3,12 +3,14 @@
 #include "CheatFunction.h"
 #include "CameraFinder.h"
 #include "RobRunReader.h"
+#include "SDK/Il2Cpp.h"
 #include "ConfigFile.h"
 #include "ConfigInstance.h"
 #include "PlayerEsp.h"
 #include "WorldEsp.h"
 #include "Esp/Radar.h"
 #include "Esp/WebRadar.h"
+#include "SDK/KillHistory.h"
 #include "DebugLog.h"
 #include "Esp/WeaponSprites.h"
 #include "Esp/IconSprites.h"
@@ -26,11 +28,12 @@
 #include <cstdio>
 #include <cstdarg>
 #include <stdexcept>
+#include <optional>
 #include <eh.h>
 
 static std::atomic<bool> g_attached{ false };
 static std::atomic<bool> g_stopAttach{ false };
-static std::atomic<bool> g_pendingAttachToast{ false };
+static std::atomic<std::optional<Il2Cpp::BuildFingerprint>> g_pendingAttachToast{ std::nullopt };
 static std::atomic<bool> g_pendingReattach{ false };
 static std::thread g_attachThread;
 static HINSTANCE g_hInstance = nullptr;
@@ -177,6 +180,13 @@ static bool AttachGame()
 		return false;
 	}
 
+	SetStage("attach:build");
+	const auto fingerprint = Il2Cpp::VerifyFingerprint(gaBase);
+	if (fingerprint == Il2Cpp::BuildFingerprint::Mismatch)
+		Diag("attach warning: unsupported game build (GameAssembly PE fingerprint mismatch); continuing");
+	else if (fingerprint == Il2Cpp::BuildFingerprint::Unavailable)
+		Diag("attach warning: could not verify game build (GameAssembly PE header unavailable); continuing");
+
 	SetStage("attach:reader");
 	{
 		std::lock_guard<std::mutex> lifecycle(g_lifecycleMutex);
@@ -197,7 +207,7 @@ static bool AttachGame()
 	Diag("keyboard %s", keyboardReady ? "ready" : "unavailable");
 	SetAttachStatus("Attached.");
 	g_attached.store(true, std::memory_order_release);
-	g_pendingAttachToast.store(true);
+	g_pendingAttachToast.store(fingerprint);
 	Aim::StartAimWorker();
 	return true;
 }
@@ -220,6 +230,7 @@ static void StartAttachLoop()
 				Sleep(100);
 		}
 	});
+	DLOG("AttachLoop started");
 }
 
 static void StopAttachLoop()
@@ -251,6 +262,7 @@ static void TickOverlay()
 		// An attach that completed during that join may have flipped the flag
 		// back on and restarted the aim worker; undo both before shutdown.
 		g_attached.store(false, std::memory_order_release);
+		g_pendingAttachToast.store(std::nullopt);
 		Aim::StopAimWorker();
 		{
 			std::lock_guard<std::mutex> lifecycle(g_lifecycleMutex);
@@ -267,16 +279,31 @@ static void TickOverlay()
 	Aim::SetDisplaySize(display.x, display.y);
 	RobRunReader::SetLootPreviewEnabled(ConfigInstance.World.UnrevealedLootLabels &&
 		!ConfigInstance.Overlay.PanicMode);
+	RobRunReader::SetKeyDoorVisibility({
+		ConfigInstance.World.GoldKeyDoors && !ConfigInstance.Overlay.PanicMode,
+		ConfigInstance.World.PurpleKeyDoors && !ConfigInstance.Overlay.PanicMode
+	});
 	RobRunReader::SetGrenadePredictionEnabled(ConfigInstance.World.Enabled &&
 		ConfigInstance.World.GrenadePrediction && !ConfigInstance.Overlay.PanicMode);
 	Radar::ProcessPendingMap();
 	// Camera polling runs on RobRunReader's dedicated high-priority thread so
 	// the render thread never stalls waiting on DMA transactions.
 
-	if (g_pendingAttachToast.exchange(false))
-		Overlay::Notify("Attached to ROB RUN", 0xFF8CDC64u, 3.f);
+	if (const auto fingerprint = g_pendingAttachToast.exchange(std::nullopt)) {
+		switch (*fingerprint) {
+		case Il2Cpp::BuildFingerprint::Match:
+			Overlay::Notify("Attached to ROB RUN", 0xFF8CDC64u, 3.f);
+			break;
+		case Il2Cpp::BuildFingerprint::Mismatch:
+			Overlay::Notify("Attached to ROB RUN (unsupported game build)", IM_COL32(255, 204, 68, 255), 6.f);
+			break;
+		case Il2Cpp::BuildFingerprint::Unavailable:
+			Overlay::Notify("Attached to ROB RUN (game build could not be verified)", IM_COL32(255, 204, 68, 255), 6.f);
+			break;
+		}
+	}
 
-	// Battle mode suppresses world markers, radar, and the money HUD.
+	// Battle Mode uses the visibility exceptions configured in the menu.
 	// Supports Hold (0: active only while key is held) and Toggle (1:
 	// flips on rising edge). Ignore while the menu is open to avoid accidental
 	// triggers when changing the binding.
@@ -363,14 +390,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 	// Apply saved settings before starting background threads or drawing the menu.
 	SetStage("config");
 	ConfigFile::Load();
+	KillHistory::Start();
 	Diag("config loaded");
 	DLOG("Config loaded");
 
 	StartAttachLoop();
-	DLOG("AttachLoop started");
-
-	// Auto-connect saved aim device so it's ready before the first frame.
 	{
+		// Auto-connect saved aim device so it's ready before the first frame.
 		using Base::Hardware::DeviceKind;
 		constexpr DeviceKind deviceKinds[] = { DeviceKind::Off, DeviceKind::KmboxUsb, DeviceKind::KmboxNet,
 			DeviceKind::Makcu, DeviceKind::Controller, DeviceKind::Ferrum, DeviceKind::Medius,
@@ -411,8 +437,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 			IconSprites::UsingEmbedded() ? 1 : 0, IconSprites::EmbeddedCount());
 		SetStage("overlay:backdrop");
 		Backdrop::Create(g_hInstance);
-		SetStage("overlay:aim");
-		Aim::StartAimWorker();
 		SetStage("overlay:ready");
 		Diag("overlay init: done");
 		DLOG("Overlay init callback done");
@@ -453,18 +477,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 						Overlay::Notify("Surface ignored for VisCheck", 0xFF41C5FFu, 2.f);
 					SetStage("draw:grenades");
 					DrawGrenadePrediction(frameSnap.get());
-					const bool battleMode = ConfigInstance.Overlay.BattleMode;
-					if (!battleMode) {
-						SetStage("draw:world");
-						DrawWorldEntities(frameSnap.get());
+					const auto& overlay = ConfigInstance.Overlay;
+					SetStage("draw:world");
+					DrawWorldEntities(frameSnap.get());
+					if (!overlay.BattleMode || overlay.BattleModeKeepHouseInfo) {
 						SetStage("draw:house");
 						DrawHouseInfo(frameSnap.get());
 					}
 					SetStage("draw:loot-preview");
 					DrawUnrevealedLootLabels(frameSnap.get());
-					if (!battleMode) {
+					if (!overlay.BattleMode || overlay.BattleModeKeepMinimap) {
 						SetStage("draw:radar");
 						Radar::Draw();
+					}
+					if (!overlay.BattleMode || overlay.BattleModeKeepFullMap) {
 						SetStage("draw:fullmap");
 						Radar::DrawFullMap();
 					}
@@ -476,6 +502,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 				}
 				SetStage("draw:ingamemap");
 				Radar::DrawInGameMapOverlay();
+				SetStage("draw:money-hud");
+				DrawMoneyHud(frameSnap.get());
 			} else {
 				SetStage("draw:aim");
 				Aim::Draw();
@@ -484,6 +512,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 			if (Overlay::MenuOpen()) {
 				SetStage("draw:menu");
 				VeoxMenu::Draw(g_attached.load(std::memory_order_acquire), GetAttachStatus());
+			} else {
+				VeoxMenu::ForgetRadarPassword();
 			}
 			SetStage("draw:idle");
 		} catch (const std::exception& e) {
@@ -521,11 +551,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 	// Run only invokes the shutdown callback on its normal teardown path. Join
 	// here too so an early startup failure cannot leave a joinable thread for
 	// the static destructor to terminate on.
-	Aim::StopAimWorker();
 	StopAttachLoop();
+	Aim::StopAimWorker();
 	SkinChanger::Stop();
 	FovChanger::Reset();
 	RobRunReader::Shutdown();
+	KillHistory::Stop();
 	g_shutdownComplete.store(true, std::memory_order_release);
 	return result;
 }

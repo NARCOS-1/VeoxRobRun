@@ -23,6 +23,7 @@ static std::wstring PickConfigPath(bool save)
 #include "ConfigInstance.h"
 #include "ConfigFile.h"
 #include "RobRunReader.h"
+#include "KillHistory.h"
 #include "RobRunMemory.h"
 #include "Memory.h"
 #include "Il2Cpp.h"
@@ -46,6 +47,7 @@ static std::wstring PickConfigPath(bool save)
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <ctime>
 #include <cmath>
 #include <cfloat>
 #include <algorithm>
@@ -71,6 +73,13 @@ extern void RequestReattach();
 namespace VeoxMenu {
 namespace {
 
+std::string DisplayPlayerName(std::string nickname)
+{
+	if (nickname.find_first_not_of(" \t\r\n\f\v") == std::string::npos)
+		return "Unknown player";
+	return nickname;
+}
+
 // ---- geometry -------------------------------------------------------------
 float kW = 920.f;
 float kH = 650.f;
@@ -88,6 +97,11 @@ constexpr float kRow = 22.f;
 float kCardW = 435.f;
 float kAvailH = 450.f;
 bool g_singleColumn = false;
+struct RadarPasswordEditor {
+	char draft[WebRadar::MaxPasswordLength + 2]{};
+	bool loaded = false;
+	bool revealed = false;
+} g_radarPassword;
 constexpr float kMinW = 760.f;
 constexpr float kMinH = 540.f;
 constexpr float kTwoColumnMin = 780.f;
@@ -207,11 +221,12 @@ enum class IconKind {
 	Sliders, Shield, Bolt, Cpu, List, Users, Palette, Map, File
 };
 
-constexpr int kTabCount = 6;
-constexpr const char* kTabNames[kTabCount] = { "Aim", "Visuals", "World", "Radar", "Misc", "Settings" };
+constexpr int kBattleTab = 6;
+constexpr int kTabCount = 7;
+constexpr const char* kTabNames[kTabCount] = { "Aim", "Visuals", "World", "Radar", "Misc", "Settings", "Battle" };
 constexpr IconKind kTabIcons[kTabCount] = {
 	IconKind::Aim, IconKind::Visuals, IconKind::World,
-	IconKind::Radar, IconKind::Misc, IconKind::Settings
+	IconKind::Radar, IconKind::Misc, IconKind::Settings, IconKind::Shield
 };
 
 struct SubTabDef { const char* name; IconKind icon; };
@@ -245,6 +260,10 @@ constexpr SubTabDef kSettingsSubs[] = {
 	{ "Overlay & Hotkeys", IconKind::Settings },
 	{ "Configs & Status",  IconKind::File },
 };
+constexpr SubTabDef kBattleSubs[] = {
+	{ "Battle Mode", IconKind::Shield },
+	{ "Kill History", IconKind::List },
+};
 
 const SubTabDef* GetSubs(int tab, int& count)
 {
@@ -255,12 +274,13 @@ const SubTabDef* GetSubs(int tab, int& count)
 	case 3: count = (int)std::size(kRadarSubs);    return kRadarSubs;
 	case 4: count = (int)std::size(kMiscSubs);     return kMiscSubs;
 	case 5: count = (int)std::size(kSettingsSubs); return kSettingsSubs;
+	case kBattleTab: count = (int)std::size(kBattleSubs); return kBattleSubs;
 	default: count = 0; return nullptr;
 	}
 }
 
 int g_tab = 0;
-int g_sub[kTabCount] = { 0, 0, 0, 0, 0, 0 };
+int g_sub[kTabCount] = {};
 bool g_dragging = false;
 ImVec2 g_dragDelta = ImVec2(0.f, 0.f);
 ImVec2 g_lastPos = ImVec2(-1.f, -1.f);
@@ -294,7 +314,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Min Dynamic FOV", 0, 0 },
 	{ "Bezier Arc", 0, 0 }, { "Curve Speed", 0, 0 }, { "Hardware Gain", 0, 0 },
 	{ "Max Distance (Aim)", 0, 0, "Max Distance" }, { "Predict Targets", 0, 0 },
-	{ "Hard Lock", 0, 0 }, { "Switch Delay", 0, 0 },
+	{ "Hard Lock", 0, 0 }, { "Target Switch Delay", 0, 0 },
 	// Aim -> Targets & Recoil
 	{ "Visible Bones Only", 0, 1 }, { "Ignore Teammates", 0, 1 }, { "Skip Knocked Players", 0, 1 },
 	{ "Skip Police targets", 0, 1 }, { "Skip Criminal targets", 0, 1 }, { "Skip Civilian targets", 0, 1 },
@@ -317,6 +337,8 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Teammate Bones", 1, 0 }, { "Teammate Color", 1, 0 }, { "Mark Players as Team", 1, 0 },
 	{ "Hidden Player ESP", 1, 0 }, { "Box ESP", 1, 0 },
 	{ "Health", 1, 0 }, { "Distance", 1, 0 }, { "Snaplines", 1, 0 }, { "Snapline Origin", 1, 0 },
+	{ "Player Aim Lines", 1, 0 }, { "Aim Line Length", 1, 0 },
+	{ "Aim Lines: Criminals", 1, 0 }, { "Aim Lines: Police", 1, 0 }, { "Aim Lines: Civilians", 1, 0 },
 	{ "Off-Screen Indicators", 1, 0 }, { "Head Hitbox Dot", 1, 0 }, { "Dot Radius", 1, 0 },
 	{ "Weapon Name", 1, 0 }, { "Weapon Sprite", 1, 0 }, { "Max Distance (Player)", 1, 0, "Max Distance" },
 	{ "Font Size (Player)", 1, 0, "Font Size" }, { "Looking At You", 1, 0 }, { "Looking Alert", 1, 0 },
@@ -354,6 +376,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Grenade Markers", 2, 0 },
 	{ "Detailed Workbench Labels", 2, 0 },
 	{ "Workbench Contents", 2, 0 },
+	{ "3D Shelf and Cabinet Contents", 2, 0 },
 	{ "Show Empty Tag", 2, 0 }, { "Defense Blocks", 2, 0 }, { "Min Cash / Value", 2, 0 },
 	{ "House / Legacy Font", 2, 0 }, { "Enable Loot Filter", 2, 0 }, { "Show on Map", 2, 0 },
 	{ "Show on Minimap", 2, 0 }, { "Hide Empty Containers", 2, 0 }, { "Hide Looted Items", 2, 0 },
@@ -418,6 +441,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Auto Map Select", 3, 0 }, { "Active Map", 3, 0 }, { "Calibrate to Map", 3, 0 },
 	// Radar -> In-Game Map
 	{ "Top-Left Minimap", 3, 1 }, { "Fullscreen Map (M)", 3, 1 }, { "Hide 3D ESP on Full Map", 3, 1 },
+	{ "Role Counters", 3, 1 },
 	{ "Icon Scale", 3, 1 }, { "Player Arrows", 3, 1 }, { "Player Heading", 3, 1 }, { "Vehicle Icons", 3, 1 },
 	{ "Player Names (Full Map)", 3, 1 }, { "Dropped Bags", 3, 1 },
 	{ "Valuables & Loot", 3, 1 }, { "Cargo", 3, 1 },
@@ -425,12 +449,20 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Camera Zoom", 4, 0 }, { "Camera Distance", 4, 0 }, { "FOV Changer", 4, 0 },
 	{ "Camera FOV", 4, 0 }, { "Instant Loot", 4, 0 }, { "Instant Safe & Door Unlock", 4, 0 },
 	{ "Mem Write Master Switch", 4, 0 }, { "Hide Default Crosshair", 4, 0 },
-	{ "Battle Mode", 4, 0 }, { "Battle Mode Key", 4, 0 }, { "Battle Mode Action", 4, 0 },
 	{ "Read Item Catalog", 4, 0 }, { "Dump Item Prices", 4, 0 }, { "Probe Money Models", 4, 0 },
 	// Misc -> Skins
 	{ "Enable Skin Changer", 4, 1 }, { "Weapon Skins", 4, 1 }, { "Cosmetics", 4, 1 },
 	// Misc -> Server
 	{ "Players On Map", 4, 2 }, { "Trusted Players", 4, 2 },
+	// Battle
+	{ "Battle Mode", kBattleTab, 0 }, { "Battle Mode Key", kBattleTab, 0 },
+	{ "Battle Mode Action", kBattleTab, 0 }, { "Keep Visible in Battle Mode", kBattleTab, 0 },
+	{ "Keep World ESP Visible", kBattleTab, 0 }, { "Keep House Info Visible", kBattleTab, 0 },
+	{ "Keep Minimap Visible", kBattleTab, 0 }, { "Keep Full Map Visible", kBattleTab, 0 },
+	{ "Keep Money & Value HUD Visible", kBattleTab, 0 }, { "Keep Vehicles Visible", kBattleTab, 0 },
+	{ "Keep Dropped Bags Visible", kBattleTab, 0 }, { "Keep Gold Key Doors Visible", kBattleTab, 0 },
+	{ "Keep Purple Key Doors Visible", kBattleTab, 0 },
+	{ "Kill History", kBattleTab, 1 }, { "You killed", kBattleTab, 1 }, { "Killed you", kBattleTab, 1 },
 	// Settings -> Overlay & Hotkeys
 	{ "Transparent", 5, 0 }, { "Click-Through When Closed", 5, 0 }, { "Always On Top", 5, 0 },
 	{ "High Contrast Menu", 5, 0 }, { "Accent Colour", 5, 0 }, { "Show FPS", 5, 0 },
@@ -1900,7 +1932,7 @@ void DrawAimGeneral()
 		ToggleRow("Predict Targets", &ConfigInstance.Aim.Prediction);
 		ToggleRow("Hard Lock", &ConfigInstance.Aim.HardLock);
 		ToggleRow("Keep Lock After Vehicle Exit", &ConfigInstance.Aim.KeepLockAfterVehicleExit);
-		SliderIntRow("Switch Delay", &ConfigInstance.Aim.TargetSwitchDelay, 0, 1000, " ms");
+		SliderIntRow("Target Switch Delay", &ConfigInstance.Aim.TargetSwitchDelay, 0, 1000, " ms");
 		EndCard();
 	}
 	ImGui::EndGroup();
@@ -2305,6 +2337,15 @@ void DrawVisualsEsp()
 		ColorToggleRow("Snaplines", &ConfigInstance.Player.Snaplines, ConfigInstance.Player.SnaplineColour);
 		if (ConfigInstance.Player.Snaplines)
 			ComboRow("Snapline Origin", &ConfigInstance.Player.SnaplineOrigin, snapOrigins, IM_ARRAYSIZE(snapOrigins));
+		ToggleRow("Player Aim Lines", &ConfigInstance.Player.AimLines);
+		if (ConfigInstance.Player.AimLines)
+		{
+			ToggleRow("Aim Lines: Criminals", &ConfigInstance.Player.AimLinesCriminals);
+			ToggleRow("Aim Lines: Police", &ConfigInstance.Player.AimLinesPolice);
+			ToggleRow("Aim Lines: Civilians", &ConfigInstance.Player.AimLinesCivilians);
+			SliderIntRow("Aim Line Length", &ConfigInstance.Player.AimLineLength,
+				PlayerConfig::MinAimLineLength, PlayerConfig::MaxAimLineLength, " m");
+		}
 		ColorToggleRow("Off-Screen Indicators", &ConfigInstance.Player.OffscreenArrows, ConfigInstance.Player.OffscreenColour);
 		ToggleRow("Off-Screen Distance", &ConfigInstance.Player.ShowOffscreenDistance);
 		ColorToggleRow("Head Hitbox Dot", &ConfigInstance.Player.HeadDot, ConfigInstance.Player.HeadDotColour);
@@ -2381,9 +2422,7 @@ void DrawVisualsEsp()
 				for (size_t i = 0; i < others.size(); ++i) {
 					const auto& e = *others[i];
 					ImGui::PushID(e.entityId);
-					std::string disp = !e.nicknameUtf8.empty()
-						? e.nicknameUtf8
-						: ("Player #" + std::to_string(e.entityId));
+					const std::string disp = DisplayPlayerName(e.nicknameUtf8);
 					const bool isAuto = e.isPartyMember || e.isClanMate || e.isPoliceMate;
 					const bool isManual = ConfigInstance.Player.IsManualTeammate(e.entityId, e.publicId, e.nicknameUtf8);
 					ImGui::AlignTextToFramePadding();
@@ -2605,10 +2644,13 @@ void DrawWorldAndLoot()
 		ToggleRow("Vehicle ESP", &ConfigInstance.World.Vehicles);
 		ToggleRow("Grenade Prediction", &ConfigInstance.World.GrenadePrediction);
 		ToggleRow("Grenade Markers", &ConfigInstance.World.Grenades);
+		ToggleRow("Gold Key Doors", &ConfigInstance.World.GoldKeyDoors);
+		ToggleRow("Purple Key Doors", &ConfigInstance.World.PurpleKeyDoors);
 		SliderIntRow("Global Max Distance", &lf.GlobalMaxDistance, 0, 3000, " m", "Unlimited");
 		ToggleRow("House Info", &ConfigInstance.World.HouseEsp);
 		ToggleRow("Detailed Workbench Labels", &ConfigInstance.World.ShowWorkbenchLabels);
 		ToggleRow("Workbench Contents", &ConfigInstance.World.ShowWorkbenchContents);
+		ToggleRow("3D Shelf and Cabinet Contents", &ConfigInstance.World.ShowShelfContents3D);
 		if (ConfigInstance.World.HouseEsp)
 			SliderIntRow("House Range", &ConfigInstance.World.HouseMaxDistance, 50, 1000, " m");
 		ToggleRow("Show Empty Tag", &ConfigInstance.World.ShowEmpty);
@@ -3266,6 +3308,53 @@ void DrawWorldCatalog()
 // ===========================================================================
 // TAB 3: RADAR
 // ===========================================================================
+void DrawWebRadarAccess()
+{
+	auto& editor = g_radarPassword;
+	if (!editor.loaded) {
+		const auto password = WebRadar::GetPassword();
+		std::copy(password.begin(), password.end(), editor.draft);
+		editor.loaded = true;
+	}
+
+	bool requirePassword = WebRadar::RequiresPassword();
+	if (ToggleRow("Require Password", &requirePassword, false, false)) {
+		if (!WebRadar::SetPasswordRequired(requirePassword))
+			Overlay::Notify("Could not save web radar password settings", IM_COL32(230, 85, 85, 255), 3.f);
+		else if (ConfigInstance.Radar.WebRadarEnabled && !WebRadar::IsRunning())
+			WebRadar::Start(ConfigInstance.Radar.WebRadarPort);
+	}
+
+	ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+	ImGui::InputTextWithHint("##RadarPassword", "Password", editor.draft, sizeof(editor.draft),
+		editor.revealed ? ImGuiInputTextFlags_None : ImGuiInputTextFlags_Password);
+	if (ButtonRow("Password Visibility", editor.revealed ? "Hide Password" : "Show Password", 142.f))
+		editor.revealed = !editor.revealed;
+	if (ButtonRow("Custom Password", "Save Password", 142.f)) {
+		const auto result = WebRadar::SetPassword(editor.draft);
+		if (result == WebRadar::PasswordSaveResult::Invalid) {
+			Overlay::Notify("Use 1 to 64 letters, digits, hyphens or underscores", IM_COL32(230, 85, 85, 255), 3.f);
+		} else if (result == WebRadar::PasswordSaveResult::Failed) {
+			Overlay::Notify("Could not save web radar password", IM_COL32(230, 85, 85, 255), 3.f);
+		} else {
+			ForgetRadarPassword();
+			if (ConfigInstance.Radar.WebRadarEnabled && !WebRadar::IsRunning())
+				WebRadar::Start(ConfigInstance.Radar.WebRadarPort);
+			Overlay::Notify("Web radar password saved", IM_COL32(70, 194, 120, 255), 2.f);
+		}
+	}
+	if (ButtonRow("Generated Password", "Randomize Password", 142.f)) {
+		if (WebRadar::RandomizePassword()) {
+			ForgetRadarPassword();
+			if (ConfigInstance.Radar.WebRadarEnabled && !WebRadar::IsRunning())
+				WebRadar::Start(ConfigInstance.Radar.WebRadarPort);
+			Overlay::Notify("Web radar password changed", IM_COL32(70, 194, 120, 255), 2.f);
+		} else {
+			Overlay::Notify("Could not change web radar password", IM_COL32(230, 85, 85, 255), 3.f);
+		}
+	}
+}
+
 void DrawRadar2DWeb()
 {
 	ImGui::BeginGroup();
@@ -3314,7 +3403,17 @@ void DrawRadar2DWeb()
 		{
 			if (SliderIntRow("Web Port", &ConfigInstance.Radar.WebRadarPort, 1024, 65535))
 				WebRadar::Start(ConfigInstance.Radar.WebRadarPort);
-			if (ButtonRow(WebRadar::GetUrl().c_str(), "Pop Out Web Radar", 142.f, true))
+		}
+		DrawWebRadarAccess();
+		if (ConfigInstance.Radar.WebRadarEnabled) {
+			const auto url = WebRadar::GetUrl();
+			if (url.empty()) {
+				Note("Password setup failed. Save or randomize a password to retry.");
+			} else if (ButtonRow("Radar Link", "Copy Radar Link", 142.f)) {
+				ImGui::SetClipboardText(url.c_str());
+				Overlay::Notify("Web radar link copied", IM_COL32(70, 194, 120, 255), 2.f);
+			}
+			if (!url.empty() && ButtonRow("Browser", "Pop Out Web Radar", 142.f, true))
 				WebRadar::OpenInBrowser();
 		}
 		EndCard();
@@ -3356,6 +3455,7 @@ void DrawRadarInGameMap()
 		SliderFloatRow("Icon Scale", &ConfigInstance.Radar.InGameMapScale, 0.5f, 2.0f, "x");
 		SectionLabel("Role Counters");
 		ToggleRow("Role Counters", &ConfigInstance.Radar.RoleCounters);
+		ImGui::SetItemTooltip("Open the overlay menu to drag the role counters on the full map or minimap.");
 		if (ConfigInstance.Radar.RoleCounters)
 		{
 			ComboRow("Counter Scope", &ConfigInstance.Radar.RoleCounterScope, kRoleCounterScopes, IM_ARRAYSIZE(kRoleCounterScopes));
@@ -3411,11 +3511,104 @@ void DrawRadarInGameMap()
 }
 
 // ===========================================================================
+// BATTLE
+// ===========================================================================
+void DrawBattleMode()
+{
+	static const char* kActions[] = { "Hold", "Toggle" };
+	auto& overlay = ConfigInstance.Overlay;
+
+	ImGui::BeginGroup();
+	BeginCard("Battle Mode", IconKind::Shield, kCardW, 0.f, false, nullptr, true);
+	ToggleRow("Battle Mode", &overlay.BattleMode);
+	HotkeyRow("Battle Mode Key", overlay.BattleModeBinding, Hotkey::AimInputs | Hotkey::AllowOff);
+	ComboRow("Battle Mode Action", &overlay.BattleModeBehavior, kActions, IM_ARRAYSIZE(kActions));
+	EndCard();
+	ImGui::EndGroup();
+
+	if (!g_singleColumn) ImGui::SameLine(0.f, kGap);
+	ImGui::BeginGroup();
+	BeginCard("Keep Visible in Battle Mode", IconKind::Visuals, kCardW, 0.f, false, nullptr, true);
+	ToggleRow("Keep World ESP Visible", &overlay.BattleModeKeepWorldEsp);
+	ToggleRow("Keep House Info Visible", &overlay.BattleModeKeepHouseInfo);
+	ToggleRow("Keep Minimap Visible", &overlay.BattleModeKeepMinimap);
+	ToggleRow("Keep Full Map Visible", &overlay.BattleModeKeepFullMap);
+	ToggleRow("Keep Money & Value HUD Visible", &overlay.BattleModeKeepMoneyHud);
+	if (overlay.BattleModeKeepWorldEsp)
+		Note("World ESP is visible. Turn it off here to choose individual markers.");
+	ImGui::BeginDisabled(overlay.BattleModeKeepWorldEsp);
+	ToggleRow("Keep Vehicles Visible", &overlay.BattleModeKeepVehicles);
+	ToggleRow("Keep Dropped Bags Visible", &overlay.BattleModeKeepDroppedBags);
+	ToggleRow("Keep Gold Key Doors Visible", &overlay.BattleModeKeepGoldKeyDoors);
+	ToggleRow("Keep Purple Key Doors Visible", &overlay.BattleModeKeepPurpleKeyDoors);
+	ImGui::EndDisabled();
+	EndCard();
+	ImGui::EndGroup();
+}
+
+void DrawKillHistoryList(const char* title, const char* emptyText,
+	const std::vector<KillHistory::Entry>& entries, float cardHeight, float tableHeight)
+{
+	ImGui::BeginGroup();
+	BeginCard(title, IconKind::List, kCardW, cardHeight, false, nullptr, true);
+	if (entries.empty()) {
+		Note("%s", emptyText);
+	} else if (ImGui::BeginTable("##history", 2,
+		ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+		ImVec2(0.f, tableHeight))) {
+		ImGui::TableSetupColumn("Player");
+		ImGui::TableSetupColumn("Date and time", ImGuiTableColumnFlags_WidthFixed,
+			ImGui::CalcTextSize("  0000-00-00 00:00  ").x);
+		ImGui::TableSetupScrollFreeze(0, 1);
+		ImGui::TableHeadersRow();
+		ImGuiListClipper clipper;
+		clipper.Begin(static_cast<int>(entries.size()));
+		while (clipper.Step()) {
+			for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+				const auto& entry = entries[entries.size() - 1 - row];
+				ImGui::TableNextRow();
+				ImGui::TableSetColumnIndex(0);
+				ImGui::TextUnformatted(entry.opponent.c_str());
+				ImGui::TableSetColumnIndex(1);
+				const std::time_t timestamp = entry.observedAt;
+				std::tm local{};
+				char date[32]{};
+				if (localtime_s(&local, &timestamp) == 0)
+					std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M", &local);
+				ImGui::TextUnformatted(date);
+			}
+		}
+		ImGui::EndTable();
+	}
+	EndCard();
+	ImGui::EndGroup();
+}
+
+void DrawKillHistory()
+{
+	const auto history = KillHistory::Get();
+	switch (KillHistory::GetSourceState()) {
+	case KillHistory::SourceState::WaitingForMatch: Note("Join a match to record new events."); break;
+	case KillHistory::SourceState::Unavailable: Note("New events are unavailable in this match."); break;
+	case KillHistory::SourceState::Ready: break;
+	}
+	if (KillHistory::HasStorageError())
+		Note("Kill History could not access its saved file.");
+
+	const float lineHeight = ImGui::GetTextLineHeight();
+	const float tableHeight = (lineHeight + 6.f) * 12.f;
+	const bool hasEntries = !history->kills.empty() || !history->deaths.empty();
+	const float cardHeight = kCardHeader + 20.f + (hasEntries ? tableHeight : lineHeight);
+	DrawKillHistoryList("You killed", "No kills recorded.", history->kills, cardHeight, tableHeight);
+	if (!g_singleColumn) ImGui::SameLine(0.f, kGap);
+	DrawKillHistoryList("Killed you", "No deaths recorded.", history->deaths, cardHeight, tableHeight);
+}
+
+// ===========================================================================
 // TAB 4: MISC
 // ===========================================================================
 void DrawMiscGameplay()
 {
-	static const char* kBattleModeActions[] = { "Hold", "Toggle" };
 	static std::vector<RobRunWorld::ProbeResult> probeResults;
 	static bool probed = false;
 
@@ -3436,17 +3629,6 @@ void DrawMiscGameplay()
 		ToggleRow("Hide Default Crosshair", &ConfigInstance.Aim.HideCrosshair, true);
 		EndCard();
 
-		ImGui::Dummy(ImVec2(0.f, kCardGap - 7.f));
-		BeginCard("Battle Mode", IconKind::Shield, kCardW, 0.f, false, nullptr, true);
-		ToggleRow("Battle Mode", &ConfigInstance.Overlay.BattleMode);
-		HotkeyRow("Battle Mode Key", ConfigInstance.Overlay.BattleModeBinding, Hotkey::AimInputs | Hotkey::AllowOff);
-		ComboRow("Battle Mode Action", &ConfigInstance.Overlay.BattleModeBehavior,
-			kBattleModeActions, IM_ARRAYSIZE(kBattleModeActions));
-		if (ConfigInstance.Overlay.BattleModeBinding == Hotkey::Off)
-			Note("Choose a specific key to activate battle mode.");
-		else
-			Note("Suppresses World ESP, Radar & Money HUD so only Player ESP draws.");
-		EndCard();
 	}
 	ImGui::EndGroup();
 
@@ -3679,9 +3861,7 @@ void DrawMiscServer()
 			item.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
 		} else item.distance = 9999.f;
 
-		item.name = RobRunMemory::WideToUtf8(ent.nickname);
-		if (item.name.empty())
-			item.name = item.isLocal ? "Local Player" : ("Player #" + std::to_string(ent.entityId));
+		item.name = DisplayPlayerName(RobRunMemory::WideToUtf8(ent.nickname));
 		item.clan = RobRunMemory::WideToUtf8(ent.clanTag);
 		item.weapon = RobRunMemory::WideToUtf8(ent.weaponName);
 		if (item.weapon.empty()) item.weapon = "None";
@@ -3940,6 +4120,7 @@ void DrawSettingsOverlay()
 		SectionLabel("HUD & Performance");
 		ToggleRow("Show FPS", &ConfigInstance.Overlay.FPSEnabled);
 		ToggleRow("Status Panel", &ConfigInstance.Overlay.StatusPanel);
+		ImGui::SetItemTooltip("Shows the Player ESP, Skeleton, Health and Distance indicators. Drag the panel while this menu is open.");
 		{
 			static const char* fontNames[kFontCount];
 			for (int i = 0; i < kFontCount; i++) fontNames[i] = g_fonts[i].name;
@@ -4226,10 +4407,20 @@ void DrawTopBar(const ImVec2& pos, ImRect& outTabsRect, ImRect& outSearchRect, I
 	float tx = pos.x + kLogoW + 14.f;
 	const float ty = pos.y + (kTop - 34.f) * 0.5f;
 	const float tabsStartX = tx;
+	float labelWidths[kTabCount]{};
+	float totalLabelWidth = 0.f;
+	for (int i = 0; i < kTabCount; ++i) {
+		labelWidths[i] = TextW(font::inter_medium_widget, kTabNames[i]);
+		totalLabelWidth += labelWidths[i];
+	}
+	// Reserve room for search and close at the minimum window width.
+	const float tabBudget = kW - (tx - pos.x) - 174.f;
+	const float extraPerTab = (tabBudget - totalLabelWidth) / kTabCount;
+	const float gap = ImClamp(extraPerTab - 44.f, 2.f, 6.f);
+	const float padding = ImClamp((extraPerTab - gap - 22.f) * 0.5f, 4.f, 11.f);
 	for (int i = 0; i < kTabCount; ++i)
 	{
-		const float lw = TextW(font::inter_medium_widget, kTabNames[i]);
-		const float bw = 11.f + 15.f + 7.f + lw + 11.f;
+		const float bw = padding * 2.f + 22.f + labelWidths[i];
 		const ImRect bb(ImVec2(tx, ty), ImVec2(tx + bw, ty + 34.f));
 
 		ImGui::SetCursorScreenPos(bb.Min);
@@ -4249,12 +4440,12 @@ void DrawTopBar(const ImVec2& pos, ImRect& outTabsRect, ImRect& outSearchRect, I
 
 		const ImU32 icCol = active ? C(kAccent) : (hov ? C(kTextDim) : C(kTextFaint));
 		const ImU32 txCol = active ? C(kText) : (hov ? C(kTextMid) : C(kTextDim));
-		DrawVectorIcon(dl, kTabIcons[i], ImVec2(bb.Min.x + 17.f, (bb.Min.y + bb.Max.y) * 0.5f), 6.f, icCol);
+		DrawVectorIcon(dl, kTabIcons[i], ImVec2(bb.Min.x + padding + 6.f, (bb.Min.y + bb.Max.y) * 0.5f), 6.f, icCol);
 		dl->AddText(font::inter_medium_widget, font::inter_medium_widget->FontSize,
-			ImVec2(bb.Min.x + 31.f, RowTextY(bb.Min.y, 34.f, font::inter_medium_widget)),
+			ImVec2(bb.Min.x + padding + 20.f, RowTextY(bb.Min.y, 34.f, font::inter_medium_widget)),
 			txCol, kTabNames[i]);
 
-		tx += bw + 6.f;
+		tx += bw + gap;
 	}
 	outTabsRect = ImRect(ImVec2(tabsStartX, ty), ImVec2(tx, ty + 34.f));
 
@@ -4470,7 +4661,7 @@ void DrawSubBar(const ImVec2& pos)
 	}
 }
 
-void DrawFooter(const ImVec2& pos, bool attached)
+void DrawFooter(const ImVec2& pos, bool attached, const std::string& statusText)
 {
 	ImDrawList* dl = ImGui::GetWindowDrawList();
 	const float fy = pos.y + kH - kFooter;
@@ -4483,9 +4674,8 @@ void DrawFooter(const ImVec2& pos, bool attached)
 
 	const ImVec4 dotCol = !dmaReady ? kRed : (!attached ? kAmber : (hasLiveSnap ? kGreen : kAmber));
 	const ImVec4 txtCol = !dmaReady ? kRed : (hasLiveSnap ? kTextMid : kAmber);
-	const char* stLabel = !dmaReady ? "DMA Offline"
-		: (!attached ? "Waiting for Game"
-		: (hasLiveSnap ? "In Match" : "Attached (Menu)"));
+	const char* stLabel = !attached ? statusText.c_str()
+		: (hasLiveSnap ? "In Match" : "Attached (Menu)");
 
 	// Left: Connection-state pill + PID
 	const float pillW = 24.f + TextW(font::inter_medium_small, stLabel) + 8.f;
@@ -4664,6 +4854,14 @@ void Init()
 	g_lastAccent = kAccent;
 }
 
+void ForgetRadarPassword()
+{
+	if (!g_radarPassword.loaded) return;
+	SecureZeroMemory(g_radarPassword.draft, sizeof(g_radarPassword.draft));
+	g_radarPassword.loaded = false;
+	g_radarPassword.revealed = false;
+}
+
 void Draw(bool attached, const std::string& statusText)
 {
 	ImGuiIO& io = ImGui::GetIO();
@@ -4785,6 +4983,8 @@ void Draw(bool attached, const std::string& statusText)
 		kAvailH = ImMax(120.f, contentH - kPadTop - kPadBot);
 
 		const int sub = g_sub[g_tab];
+		if (g_tab != 3 || sub != 0 || !Overlay::MenuOpen())
+			ForgetRadarPassword();
 		switch (g_tab) {
 		case 0:
 			if (sub == 0) DrawAimGeneral();
@@ -4804,8 +5004,8 @@ void Draw(bool attached, const std::string& statusText)
 			else DrawWorldLegacyEsp();
 			break;
 		case 3:
-			if (sub == 0) DrawRadar2DWeb();
-			else DrawRadarInGameMap();
+			if (sub != 0) DrawRadarInGameMap();
+			else if (Overlay::MenuOpen()) DrawRadar2DWeb();
 			break;
 		case 4:
 			if (sub == 0) DrawMiscGameplay();
@@ -4816,6 +5016,10 @@ void Draw(bool attached, const std::string& statusText)
 			if (sub == 0) DrawSettingsOverlay();
 			else DrawSettingsConfigs(attached, statusText);
 			break;
+		case kBattleTab:
+			if (sub == 0) DrawBattleMode();
+			else DrawKillHistory();
+			break;
 		default: break;
 		}
 
@@ -4823,7 +5027,7 @@ void Draw(bool attached, const std::string& statusText)
 		ImGui::PopStyleColor();
 		ImGui::PopStyleVar(2);
 
-		DrawFooter(pos, attached);
+		DrawFooter(pos, attached, statusText);
 
 		// Subtle bottom-right resize grip diagonals
 		{

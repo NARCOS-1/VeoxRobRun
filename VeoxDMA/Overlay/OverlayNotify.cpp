@@ -14,10 +14,6 @@ std::string g_notifyText;
 unsigned int g_notifyColor = 0xFFFFFFFFu;
 std::chrono::steady_clock::time_point g_notifyExpiry{};
 
-// Status window position, persisted across frames so it stays draggable.
-bool g_statusPosInit = false;
-ImVec2 g_statusPos{ 20.f, 20.f };
-
 constexpr ImU32 kAccent = IM_COL32(30, 120, 255, 255);
 constexpr ImU32 kText = IM_COL32(235, 238, 245, 255);
 constexpr ImU32 kTextDim = IM_COL32(110, 118, 135, 255);
@@ -42,10 +38,7 @@ void OverlayNotify::Show(const char* msg, unsigned int col, float seconds)
 
 void OverlayNotify::Draw()
 {
-	// ---- feature status window --------------------------------------------
-	// The menu draws its own info bar in the same corner, so hide this one
-	// while the menu is open.
-	if (!Overlay::MenuOpen() && ConfigInstance.Overlay.StatusPanel)
+	if (ConfigInstance.Overlay.StatusPanel && !Overlay::PanicActive())
 	{
 		const PlayerConfig& cfg = ConfigInstance.Player;
 		const StatusEntry entries[4] = {
@@ -68,13 +61,9 @@ void OverlayNotify::Draw()
 		const float winW = pad + dotR * 2.f + 8.f + maxW + pad;
 		const float winH = pad + lineH * count + pad;
 
-		if (!g_statusPosInit)
-		{
-			g_statusPos = ImVec2(20.f, 20.f);
-			g_statusPosInit = true;
-		}
-
-		ImGui::SetNextWindowPos(g_statusPos, ImGuiCond_Once);
+		auto& placement = ConfigInstance.Overlay.StatusPanelWindow;
+		ImGui::SetNextWindowPos(placement.Saved ? ImVec2(placement.X, placement.Y) : ImVec2(20.f, 20.f),
+			ImGuiCond_Appearing);
 		ImGui::SetNextWindowSize(ImVec2(winW, winH));
 		ImGui::PushStyleColor(ImGuiCol_WindowBg, kBg);
 		ImGui::PushStyleColor(ImGuiCol_Border, kBorder);
@@ -83,10 +72,14 @@ void OverlayNotify::Draw()
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
 		ImGui::Begin("##veox_status_overlay", nullptr,
 			ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-			ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoCollapse |
-			ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus);
+			ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+			ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+			(Overlay::MenuOpen() ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoInputs));
 
-		g_statusPos = ImGui::GetWindowPos();
+		const ImVec2 pos = ImGui::GetWindowPos();
+		placement.Saved = true;
+		placement.X = pos.x;
+		placement.Y = pos.y;
 		ImDrawList* dl = ImGui::GetWindowDrawList();
 		const ImVec2 cursor = ImGui::GetCursorScreenPos();
 

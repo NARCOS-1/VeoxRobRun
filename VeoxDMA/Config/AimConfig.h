@@ -162,7 +162,7 @@ public:
 	bool Prediction = false;      // Adaptive target prediction
 	bool HardLock = false;        // keep the current target outside the FOV
 	bool KeepLockAfterVehicleExit = true;
-	int TargetSwitchDelay = 200;  // ms before allowing a new target (0 = instant)
+	int TargetSwitchDelay = 200;  // ms from acquisition or loss (0 = instant)
 
 	// --- Natural Aim Assist / Humanization -----------------------------
 	float DeadzonePx = 0.0f;       // 0..25 px: stop pulling once crosshair is already on target
@@ -395,7 +395,7 @@ public:
 		Prediction = j[ConfigName].value(LIT("Prediction"), Prediction);
 		HardLock = j[ConfigName].value(LIT("HardLock"), HardLock);
 		KeepLockAfterVehicleExit = j[ConfigName].value(LIT("KeepLockAfterVehicleExit"), KeepLockAfterVehicleExit);
-		TargetSwitchDelay = j[ConfigName].value(LIT("TargetSwitchDelay"), TargetSwitchDelay);
+		TargetSwitchDelay = std::clamp(j[ConfigName].value(LIT("TargetSwitchDelay"), TargetSwitchDelay), 0, 1000);
 		DeadzonePx = j[ConfigName].value(LIT("DeadzonePx"), DeadzonePx);
 		HumanizeOffsetCm = j[ConfigName].value(LIT("HumanizeOffsetCm"), HumanizeOffsetCm);
 		SoftEntry = j[ConfigName].value(LIT("SoftEntry"), SoftEntry);

@@ -2634,6 +2634,8 @@ static void ReadFurniture(std::uintptr_t building, std::uintptr_t allowedOffset,
     const bool haveInstalled = ReadPlotReference(building, installedOffset, installedDictionary) &&
         ReadPlotReferenceDictionary(installedDictionary, installed, true);
     room.furnitureUnavailable |= !haveSlots || !haveInstalled;
+    const char* modelClass = shelving ? "ShelvingModel" : "StorageBoxModel";
+    const char* descriptionClass = shelving ? "ShelvingDescription" : "StorageDescription";
 
     for (const auto& entry : installed) {
         if (std::none_of(slots.begin(), slots.end(), [&](const auto& slot) { return slot.key == entry.key; }))
@@ -2658,15 +2660,20 @@ static void ReadFurniture(std::uintptr_t building, std::uintptr_t allowedOffset,
         const auto match = std::find_if(installed.begin(), installed.end(),
             [&](const auto& item) { return item.key == entry.key; });
         const auto model = match == installed.end() ? 0 : match->value;
+        const bool modelInstalled = Il2Cpp::IsClassOrDerived(model, modelClass);
         std::uintptr_t description = 0;
-        if (entry.value) ReadPlotReferenceValue(entry.value, description);
-        slot.occupancyAvailable = haveInstalled || model || description;
-        slot.occupied = model || description;
-        if (model) {
+        const bool descriptionRead = entry.value && ReadPlotReferenceValue(entry.value, description);
+        const bool descriptionInstalled = descriptionRead && Il2Cpp::IsClassOrDerived(description, descriptionClass);
+        // A failed reference read can leave a nonzero value. Require a typed object for occupancy.
+        slot.occupied = modelInstalled || descriptionInstalled;
+        const bool emptyObserved = !model && (haveInstalled || (descriptionRead && !description));
+        slot.occupancyAvailable = slot.occupied || emptyObserved;
+        if (modelInstalled) {
             std::uintptr_t location = 0;
             if (ReadHouseDescription(model, "<DescriptionModel>k__BackingField", location) && location) {
                 std::uintptr_t modelDescription = 0;
-                if (ReadHouseDescription(location, "<Description>k__BackingField", modelDescription)) {
+                if (ReadHouseDescription(location, "<Description>k__BackingField", modelDescription) &&
+                    Il2Cpp::IsClassOrDerived(modelDescription, descriptionClass)) {
                     auto modelItemId = ReadIdentifiedId(modelDescription);
                     if (LooksLikeId(modelItemId)) slot.itemId = std::move(modelItemId);
                 }
@@ -2675,7 +2682,7 @@ static void ReadFurniture(std::uintptr_t building, std::uintptr_t allowedOffset,
             }
             if (shelving) slot.contentsAvailable = ReadShelfCargo(model, slot);
         }
-        if (slot.occupied && slot.itemId.empty()) {
+        if (descriptionInstalled && slot.itemId.empty()) {
             slot.itemId = ReadIdentifiedId(description);
             if (!LooksLikeId(slot.itemId)) slot.itemId.clear();
         }

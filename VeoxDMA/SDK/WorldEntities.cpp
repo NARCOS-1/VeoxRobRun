@@ -2288,7 +2288,7 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
         if (ReadCollection(world, rr::WorldEntitiesModel::DefenseBlockPublicModels, entries)) {
             for (const auto& entry : entries) {
                 const std::uintptr_t model = entry.value;
-                if (model <= 0x10000) continue;
+                if (!Il2Cpp::IsClass(model, "DefenseBlockPublicModel")) continue;
 
                 // DescriptionModel<LocationDefenseBlockDescription> wrapper at +0x10
                 const std::uintptr_t descWrapper = RobRunMemory::ReadPtr(
@@ -2307,22 +2307,15 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
                     continue;
 
                 bool isRaided = false;
-                bool isSlotsEmpty = false;
                 const std::uintptr_t raidedWrapper = RobRunMemory::ReadPtr(
                     model + rr::DefenseBlockPublicModel::IsRaided);
                 if (raidedWrapper > 0x10000)
                     Il2Cpp::ReadPrimitiveBool(raidedWrapper, isRaided);
-                const std::uintptr_t emptyWrapper = RobRunMemory::ReadPtr(
-                    model + rr::DefenseBlockPublicModel::IsSlotsEmpty);
-                if (emptyWrapper > 0x10000)
-                    Il2Cpp::ReadPrimitiveBool(emptyWrapper, isSlotsEmpty);
 
                 Entity entity{};
                 entity.id = entry.key;
                 entity.kind = Kind::DefenseBlock;
                 entity.position = position;
-                entity.hasEmptyFlag = true;
-                entity.empty = isSlotsEmpty;
                 entity.label = isRaided ? "Fuse [raided]" : "Fuse";
                 out.entities.push_back(std::move(entity));
                 ++out.defenseBlocks;
@@ -2381,43 +2374,12 @@ static void ReadDefenseBlock(std::uintptr_t building, std::uintptr_t offset, Bui
         return;
     }
     info.hasDefense = true;
+    if (!Il2Cpp::IsClass(defPtr, "DefenseBlockPublicModel")) return;
     const std::uintptr_t raidedW = RobRunMemory::ReadPtr(defPtr + rr::DefenseBlockPublicModel::IsRaided);
-    const std::uintptr_t emptyW = RobRunMemory::ReadPtr(defPtr + rr::DefenseBlockPublicModel::IsSlotsEmpty);
     const std::uintptr_t lockW = RobRunMemory::ReadPtr(defPtr + rr::DefenseBlockPublicModel::RaidLockTs);
     const bool raidOk = Il2Cpp::ReadPrimitiveBool(raidedW, info.isRaided);
-    const bool fusesOk = Il2Cpp::ReadPrimitiveBool(emptyW, info.isFusesEmpty);
     const bool lockOk = Il2Cpp::ReadPrimitiveInt64(lockW, info.raidLockTs);
-    info.defenseAvailable = raidOk && fusesOk && lockOk;
-}
-
-static void ReadDoors(std::uintptr_t building, std::uintptr_t offset, BuildingInfo& info)
-{
-    std::uintptr_t doorsDict = 0;
-    if (!ReadPlotReference(building, offset, doorsDict)) return;
-    if (!doorsDict) {
-        info.doorsAvailable = true;
-        return;
-    }
-
-    std::vector<RobRunMemory::DictEntry> doorEntries;
-    if (!RobRunMemory::ReadDictInt(doorsDict, doorEntries, false))
-        return;
-
-    info.doorsAvailable = true;
-    for (const auto& de : doorEntries) {
-        if (de.value <= 0x10000) continue;
-        ++info.doorCount;
-        const std::uintptr_t doorModel = RobRunMemory::ReadPtr(
-            de.value + 0x28); // BuilderDoorModel.DoorModel at 0x28
-        const auto stateModel = doorModel ? RobRunMemory::ReadPtr(doorModel + rr::DoorModelOffset::State) : 0;
-        const auto stateW = stateModel ? RobRunMemory::ReadPtr(stateModel + rr::DoorStateModelOffset::_state) : 0;
-        const auto descPtr = stateW ? RobRunMemory::ReadPtr(stateW + 0x18) : 0;
-        int index = 0;
-        if (!descPtr || !RobRunMemory::ReadBytes(descPtr + rr::IdentifiedBase::Index, &index, sizeof(index)))
-            info.doorsAvailable = false;
-        else if (index != 2)
-            ++info.doorsOpen;
-    }
+    info.defenseAvailable = raidOk && lockOk;
 }
 
 static bool ReadPlotReference(std::uintptr_t object, std::uintptr_t offset,
@@ -2463,6 +2425,52 @@ static bool ReadPlotReferenceDictionary(std::uintptr_t collection,
     return name.starts_with("Dictionary") &&
         ReadPlotReference(collection, rr::Dict::entries, backing) && backing == 0 &&
         RobRunMemory::ReadBytes(collection + rr::Dict::count, &count, sizeof(count)) && count == 0;
+}
+
+static bool ReadPlacedDescription(std::uintptr_t model, std::uintptr_t offset,
+    const char* type, std::uintptr_t& location)
+{
+    std::uintptr_t wrapper = 0;
+    return ReadPlotReference(model, offset, wrapper) &&
+        ReadPlotReference(wrapper, rr::DescriptionModelT::Value, location) &&
+        (!location || Il2Cpp::IsClassOrDerived(location, type));
+}
+
+static void ReadDoors(std::uintptr_t building, std::uintptr_t offset, BuildingInfo& info)
+{
+    std::uintptr_t dictionary = 0;
+    std::vector<RobRunMemory::RefDictEntry> doors;
+    if (!ReadPlotReference(building, offset, dictionary) ||
+        (dictionary && !ReadPlotReferenceDictionary(dictionary, doors))) return;
+
+    info.doorsAvailable = true;
+    for (const auto& door : doors) {
+        if (!door.value) continue;
+        std::uintptr_t location = 0;
+        if (!Il2Cpp::IsClass(door.value, "BuilderDoorModel") ||
+            !ReadPlacedDescription(door.value, rr::BuilderDoorModel::DescriptionModel,
+                "LocationBuilderDoorDescription", location)) {
+            info.doorsAvailable = false;
+            continue;
+        }
+        if (!location) continue;
+
+        ++info.doorCount;
+        std::uintptr_t model = 0, stateModel = 0, state = 0, description = 0;
+        int index = -1;
+        if (!ReadPlotReference(door.value, rr::BuilderDoorModel::DoorModel, model) ||
+            !ReadPlotReference(model, rr::DoorModelOffset::State, stateModel) ||
+            !ReadPlotReference(stateModel, rr::DoorStateModelOffset::_state, state) ||
+            !ReadPlotReferenceValue(state, description) ||
+            !Il2Cpp::IsClass(description, "DoorStateDescription") ||
+            !RobRunMemory::ReadBytes(description + rr::IdentifiedBase::Index, &index, sizeof(index)) ||
+            index < 0 || index > 2) {
+            info.doorsAvailable = false;
+            continue;
+        }
+        // DoorStateDescription registers opened_forward, opened_backward and closed in this order.
+        if (index < 2) ++info.doorsOpen;
+    }
 }
 
 static bool ReadHouseReference(std::uintptr_t object, const char* name, std::uintptr_t& value)
@@ -2624,6 +2632,25 @@ static bool ReadShelfCargo(std::uintptr_t model, FurnitureSlot& slot)
     return complete;
 }
 
+static std::string ReadFurnitureTypeId(std::uintptr_t description, bool shelving)
+{
+    auto id = ReadIdentifiedId(description);
+    if (LooksLikeId(id)) return id;
+
+    const auto registry = RobRunMemory::ReadPtr(Il2Cpp::Base() +
+        (shelving ? rr::TypeInfo::ShelvingDescriptions : rr::TypeInfo::StorageDescriptions));
+    if (Il2Cpp::ClassNameOfClass(registry) != (shelving ? "ShelvingDescriptions" : "StorageDescriptions"))
+        return {};
+    const auto statics = Il2Cpp::StaticFields(registry);
+    // After the enum object, both registries hold the six items in catalog order.
+    std::array<std::uintptr_t, 6> types{};
+    if (!statics || !RobRunMemory::ReadBytes(statics + sizeof(std::uintptr_t), types.data(), sizeof(types)))
+        return {};
+    const auto match = std::find(types.begin(), types.end(), description);
+    if (match == types.end()) return {};
+    return std::string(shelving ? "shelving_" : "storage_") + std::to_string(match - types.begin() + 1);
+}
+
 static void ReadFurniture(std::uintptr_t building, std::uintptr_t allowedOffset,
     std::uintptr_t installedOffset, bool shelving, BuildingInfo& room)
 {
@@ -2636,6 +2663,9 @@ static void ReadFurniture(std::uintptr_t building, std::uintptr_t allowedOffset,
     room.furnitureUnavailable |= !haveSlots || !haveInstalled;
     const char* modelClass = shelving ? "ShelvingModel" : "StorageBoxModel";
     const char* descriptionClass = shelving ? "ShelvingDescription" : "StorageDescription";
+    const char* locationClass = shelving ? "LocationShelvingDescription" : "LocationStorageDescription";
+    const auto descriptionModelOffset = shelving ? rr::ShelvingModel::DescriptionModel
+        : rr::StorageBoxModel::DescriptionModel;
 
     for (const auto& entry : installed) {
         if (std::none_of(slots.begin(), slots.end(), [&](const auto& slot) { return slot.key == entry.key; }))
@@ -2660,32 +2690,29 @@ static void ReadFurniture(std::uintptr_t building, std::uintptr_t allowedOffset,
         const auto match = std::find_if(installed.begin(), installed.end(),
             [&](const auto& item) { return item.key == entry.key; });
         const auto model = match == installed.end() ? 0 : match->value;
-        const bool modelInstalled = Il2Cpp::IsClassOrDerived(model, modelClass);
+        // The room has a model for each slot. Its location is populated only for placed furniture.
+        std::uintptr_t location = 0;
+        const bool placementRead = Il2Cpp::IsClassOrDerived(model, modelClass) &&
+            ReadPlacedDescription(model, descriptionModelOffset, locationClass, location);
+        const bool placed = placementRead && location;
         std::uintptr_t description = 0;
         const bool descriptionRead = entry.value && ReadPlotReferenceValue(entry.value, description);
         const bool descriptionInstalled = descriptionRead && Il2Cpp::IsClassOrDerived(description, descriptionClass);
-        // A failed reference read can leave a nonzero value. Require a typed object for occupancy.
-        slot.occupied = modelInstalled || descriptionInstalled;
-        const bool emptyObserved = !model && (haveInstalled || (descriptionRead && !description));
+        slot.occupied = placed || descriptionInstalled;
+        const bool emptyObserved = (placementRead && !location) ||
+            (!model && (haveInstalled || (descriptionRead && !description)));
         slot.occupancyAvailable = slot.occupied || emptyObserved;
-        if (modelInstalled) {
-            std::uintptr_t location = 0;
-            if (ReadHouseDescription(model, "<DescriptionModel>k__BackingField", location) && location) {
-                std::uintptr_t modelDescription = 0;
-                if (ReadHouseDescription(location, "<Description>k__BackingField", modelDescription) &&
-                    Il2Cpp::IsClassOrDerived(modelDescription, descriptionClass)) {
-                    auto modelItemId = ReadIdentifiedId(modelDescription);
-                    if (LooksLikeId(modelItemId)) slot.itemId = std::move(modelItemId);
-                }
-                slot.hasPosition = ReadHousePosition(location, slot.position);
-                ReadHouseInt(location, "<EntityId>k__BackingField", slot.entityId);
-            }
+        if (placed) {
+            std::uintptr_t modelDescription = 0;
+            if (ReadPlotReference(location, rr::LocationFurnitureDescription::Description, modelDescription) &&
+                Il2Cpp::IsClassOrDerived(modelDescription, descriptionClass))
+                slot.itemId = ReadFurnitureTypeId(modelDescription, shelving);
+            slot.hasPosition = ReadHousePosition(location, slot.position);
+            ReadHouseInt(location, "<EntityId>k__BackingField", slot.entityId);
             if (shelving) slot.contentsAvailable = ReadShelfCargo(model, slot);
         }
-        if (descriptionInstalled && slot.itemId.empty()) {
-            slot.itemId = ReadIdentifiedId(description);
-            if (!LooksLikeId(slot.itemId)) slot.itemId.clear();
-        }
+        if (descriptionInstalled && slot.itemId.empty())
+            slot.itemId = ReadFurnitureTypeId(description, shelving);
         room.furniture.push_back(std::move(slot));
     }
 }
@@ -3097,6 +3124,85 @@ static void ReadMoneyTable(std::uintptr_t building, std::uintptr_t plot, Buildin
         cableBroken, lastTick, battleNowMs);
 }
 
+static GarageSlot ReadGarageSlot(int number, std::uintptr_t model)
+{
+    GarageSlot slot{};
+    slot.number = number;
+    if (!model) {
+        slot.state = GarageSlotState::Empty;
+        return slot;
+    }
+    if (!Il2Cpp::IsClassOrDerived(model, "PlotCarModel")) return slot;
+
+    std::uintptr_t data = 0, reference = 0, description = 0;
+    if (!ReadPlotReference(model, rr::PlotCarModel::Data, data) ||
+        !Il2Cpp::IsClassOrDerived(data, "PlotCarData") ||
+        !ReadPlotReference(data, rr::PlotCarData::Description, reference) ||
+        !ReadPlotReferenceValue(reference, description) ||
+        (description && !Il2Cpp::IsClassOrDerived(description, "CarDescription"))) return slot;
+
+    std::uintptr_t flag = 0;
+    bool spawned = false;
+    const bool haveSpawned = ReadPlotReference(data, rr::PlotCarData::IsVehicleSpawned, flag) &&
+        Il2Cpp::IsClass(flag, "BoolData") && Il2Cpp::ReadPrimitiveBool(flag, spawned);
+    std::uintptr_t confirmed = 0;
+    if (!ReadPlotReferenceValue(reference, confirmed) || confirmed != description) return slot;
+
+    if (!description) {
+        if (haveSpawned && !spawned) slot.state = GarageSlotState::Empty;
+        return slot;
+    }
+    slot.carId = ReadIdentifiedId(description);
+    if (!LooksLikeId(slot.carId)) slot.carId.clear();
+    if (haveSpawned) slot.state = spawned ? GarageSlotState::Spawned : GarageSlotState::Parked;
+    return slot;
+}
+
+static void ReadCarGarage(std::uintptr_t building, std::uintptr_t offset, BuildingInfo& room)
+{
+    std::uintptr_t garage = 0;
+    if (!ReadPlotReference(building, offset, garage)) {
+        room.carGarage.emplace();
+        return;
+    }
+    if (!garage) return;
+
+    auto& info = room.carGarage.emplace();
+    std::uintptr_t dictionary = 0;
+    std::vector<RobRunMemory::RefDictEntry> entries;
+    if (!Il2Cpp::IsClass(garage, "PlotCarGarageModel") ||
+        !ReadPlotReference(garage, rr::PlotCarGarageModel::Cars, dictionary) ||
+        !ReadPlotReferenceDictionary(dictionary, entries, true) || entries.size() > 2) return;
+
+    if (entries.empty()) {
+        // Buildings without an installed car garage can still have a garage model.
+        std::uintptr_t wrapper = 0, location = 0;
+        if (!ReadPlotReference(garage, rr::PlotCarGarageModel::DescriptionModel, wrapper) ||
+            !ReadPlotReferenceValue(wrapper, location)) return;
+        if (!location) {
+            room.carGarage.reset();
+            return;
+        }
+        if (!Il2Cpp::IsClass(location, "LocationGarageDescription`1")) return;
+    }
+
+    for (const auto& entry : entries) {
+        int index = -1;
+        if (!Il2Cpp::IsClass(entry.key, "PlotCarSlotDescription") ||
+            !RobRunMemory::ReadBytes(entry.key + rr::IdentifiedBase::Index, &index, sizeof(index)) ||
+            index < 0 || index > 1 ||
+            std::any_of(info.slots.begin(), info.slots.end(),
+                [index](const auto& slot) { return slot.number == index + 1; })) {
+            info.slots.clear();
+            return;
+        }
+        info.slots.push_back(ReadGarageSlot(index + 1, entry.value));
+    }
+    std::sort(info.slots.begin(), info.slots.end(),
+        [](const auto& a, const auto& b) { return a.number < b.number; });
+    info.slotsAvailable = true;
+}
+
 static void ReadBuildingFurniture(std::uintptr_t building, bool main, BuildingInfo& room)
 {
     ReadFurniture(building, main ? rr::MainBuildingModel::StorageSlots : rr::OutbuildingModel::StorageSlots,
@@ -3212,6 +3318,7 @@ bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, Plot
             ReadDoors(mainBld, rr::MainBuildingModel::Doors, plot.mainBuilding);
             if (plot.workbenchesScanned) {
                 ReadBuildingFurniture(mainBld, true, plot.mainBuilding);
+                ReadCarGarage(mainBld, rr::MainBuildingModel::CarGarage, plot.mainBuilding);
                 if (!checkedMoneyRules && battleNowMs > 0) {
                     haveMoneyRules = ReadMoneyRules(moneyRules);
                     checkedMoneyRules = true;
@@ -3268,6 +3375,7 @@ bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, Plot
                     if (slot != roomSlots.cend()) ReadRoom(oe.value, slot->value, ob, battleNowMs);
                     if (plot.workbenchesScanned) {
                         ReadBuildingFurniture(oe.value, false, ob);
+                        ReadCarGarage(oe.value, rr::OutbuildingModel::CarGarage, ob);
                         ReadCargoWorkbenches(oe.value, "<CargoOpenWorkbenchesModel>k__BackingField",
                             WorkbenchKind::CargoOpen, ob, battleNowMs);
                         ReadCargoWorkbenches(oe.value, "<CargoExchangeWorkbenchesModel>k__BackingField",
@@ -3312,7 +3420,6 @@ static bool RememberBuilding(BuildingInfo& live, const BuildingInfo& previous)
         live.defenseAvailable = true;
         live.hasDefense = previous.hasDefense;
         live.isRaided = previous.isRaided;
-        live.isFusesEmpty = previous.isFusesEmpty;
         live.raidLockTs = previous.raidLockTs;
         restored = true;
     }

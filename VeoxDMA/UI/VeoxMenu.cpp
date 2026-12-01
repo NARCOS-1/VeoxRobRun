@@ -34,6 +34,7 @@ static std::wstring PickConfigPath(bool save)
 #include "../Aim/AimController.h"
 #include "../Overlay/Overlay.h"
 #include "../Esp/Radar.h"
+#include "../Esp/HouseExport.h"
 #include "../Esp/PlayerEsp.h"
 #include "../Esp/WebRadar.h"
 #include "../Esp/IconSprites.h"
@@ -372,6 +373,8 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Pose Smoothing", 1, 2 }, { "Blend Alpha", 1, 2 }, { "Native Camera", 1, 2 },
 	// World -> World & Loot
 	{ "Enable World ESP", 2, 0 }, { "Vehicle ESP", 2, 0 }, { "House Info", 2, 0 }, { "House Range", 2, 0 },
+	{ "Auto-export Houses on Map Exit", 2, 0 }, { "Export Houses Now", 2, 0 },
+	{ "Open Exports Folder", 2, 0 },
 	{ "Grenade Prediction", 2, 0 },
 	{ "Grenade Markers", 2, 0 },
 	{ "Detailed Workbench Labels", 2, 0 },
@@ -2648,8 +2651,35 @@ void DrawWorldAndLoot()
 		ToggleRow("Purple Key Doors", &ConfigInstance.World.PurpleKeyDoors);
 		SliderIntRow("Global Max Distance", &lf.GlobalMaxDistance, 0, 3000, " m", "Unlimited");
 		ToggleRow("House Info", &ConfigInstance.World.HouseEsp);
+		if (ToggleRow("Auto-export Houses on Map Exit", &ConfigInstance.World.HouseAutoExport))
+			HouseExport::SetAutoExport(ConfigInstance.World.HouseAutoExport);
+		const auto houseExport = HouseExport::GetStatus();
+		const bool exportButtonsFit = ImGui::GetContentRegionAvail().x >= 290.f + ImGui::GetStyle().ItemSpacing.x;
+		ImGui::BeginDisabled(houseExport.houseCount == 0);
+		if (InlineButton("Export Houses Now", 144.f))
+			HouseExport::ExportNow();
+		MaybeFlashRow(ImGui::GetWindowDrawList(), ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()),
+			"Export Houses Now");
+		ImGui::EndDisabled();
+		if (exportButtonsFit) ImGui::SameLine();
+		if (InlineButton("Open Exports Folder", 146.f) && !HouseExport::OpenExportFolder())
+			Overlay::Notify("Could not open the HouseExports folder", IM_COL32(255, 204, 68, 255), 4.f);
+		MaybeFlashRow(ImGui::GetWindowDrawList(), ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()),
+			"Open Exports Folder");
+		if (houseExport.houseCount)
+			Note("%s%s  |  %zu cached %s", houseExport.map.c_str(),
+				houseExport.previousMap ? " (previous map)" : "", houseExport.houseCount,
+				houseExport.houseCount == 1 ? "house" : "houses");
+		else
+			Note("No cached houses to export.");
+		if (houseExport.pending)
+			Note("Exporting houses...");
+		else if (!houseExport.result.empty())
+			Note("%s", houseExport.result.c_str());
 		ToggleRow("Detailed Workbench Labels", &ConfigInstance.World.ShowWorkbenchLabels);
 		ToggleRow("Workbench Contents", &ConfigInstance.World.ShowWorkbenchContents);
+		if (ToggleRow("Grow Room Plant Type and Level", &ConfigInstance.World.ShowGrowRoomPlantLevels))
+			HouseExport::SetGrowRoomPlantLevels(ConfigInstance.World.ShowGrowRoomPlantLevels);
 		ToggleRow("3D Shelf and Cabinet Contents", &ConfigInstance.World.ShowShelfContents3D);
 		if (ConfigInstance.World.HouseEsp)
 			SliderIntRow("House Range", &ConfigInstance.World.HouseMaxDistance, 50, 1000, " m");

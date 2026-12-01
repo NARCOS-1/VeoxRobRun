@@ -148,9 +148,40 @@ inline constexpr std::uintptr_t PaymentsProcessor = 0xE8;
 
 namespace GameModel {
 inline constexpr std::uintptr_t BattleModel = 0x10;
+inline constexpr std::uintptr_t GlobalModel = 0x30;
+}
+
+namespace GlobalModel {
+inline constexpr std::uintptr_t RealmInfoModel = 0x260;
+}
+
+namespace RealmInfoModel {
+inline constexpr std::uintptr_t Data = 0x10; // RealmInfoData
+}
+
+namespace RealmInfoData {
+inline constexpr std::uintptr_t OwnedSettlements = 0x28; // RealmOwnedSettlementsData
+}
+
+namespace RealmOwnedSettlementsData {
+inline constexpr std::uintptr_t Items = 0x40; // Dictionary<SectorDescription, SectorOwnedSettlementsData>
+}
+
+namespace SectorOwnedSettlementsData {
+inline constexpr std::uintptr_t Items = 0x40; // Dictionary<SettlementDescription, OwnedSettlementData>
+}
+
+namespace OwnedSettlementData {
+inline constexpr std::uintptr_t SettlementName = 0x28; // SettlementNameData (StringData)
+}
+
+namespace RegionUserBattleRoomModel {
+inline constexpr std::uintptr_t Sector = 0x38; // IPrimitiveData<SectorDescription>
+inline constexpr std::uintptr_t Settlement = 0x40; // IPrimitiveData<SettlementDescription>
 }
 
 namespace BattleModel {
+inline constexpr std::uintptr_t BattleRoomModel          = 0x10;
 inline constexpr std::uintptr_t BattleCharacterModel     = 0x20;
 inline constexpr std::uintptr_t PlayerRotationInput      = 0x40;
 inline constexpr std::uintptr_t EntityModelDict          = 0x50;
@@ -241,6 +272,8 @@ namespace BattleEntitiesModel {
 inline constexpr std::uintptr_t EntityDict             = 0x50; // Dictionary<int, entity>
 inline constexpr std::uintptr_t WorldEntitiesModel     = 0x60; // new offset set
 inline constexpr std::uintptr_t CharacterSlotsRoot     = 0x80; // legacy fallback
+inline constexpr std::uintptr_t Location               = 0x98; // LocationDescription
+inline constexpr std::uintptr_t Sector                 = 0xA0; // SectorDescription
 inline constexpr std::uintptr_t LocalPlayerEntityModel = 0xD0;
 inline constexpr std::uintptr_t Player                 = 0xD0; // new offset set alias
 }
@@ -508,8 +541,31 @@ inline constexpr std::uintptr_t _characterEntityViews       = 0x110; // Dictiona
 }
 
 namespace BattleUpdater {
+inline constexpr std::uintptr_t CinematicUpdater              = 0x1E0;
 inline constexpr std::uintptr_t _clanBattleLootObjectUpdater = 0x3F0;
 inline constexpr std::uintptr_t _isBattleInputDisabled       = 0x3F8;
+}
+
+namespace BattleCinematicUpdater {
+inline constexpr std::uintptr_t BattleModel = 0x10;
+inline constexpr std::uintptr_t LocationNameUpdater = 0x50;
+}
+
+namespace LocationNameUpdater {
+inline constexpr std::uintptr_t View = 0x28;
+inline constexpr std::uintptr_t Showed = 0x70;
+}
+
+namespace LocationNameView {
+inline constexpr std::uintptr_t Name = 0x30; // TextLabel<string>
+}
+
+namespace TextLabelT {
+inline constexpr std::uintptr_t Argument = 0x18; // ILocalizationArgument<string>
+}
+
+namespace LocalizationBoxT {
+inline constexpr std::uintptr_t Value = 0x10;
 }
 
 namespace BattleScreenContent {
@@ -822,7 +878,6 @@ namespace DefenseBlockPublicModel {
 inline constexpr std::uintptr_t DescriptionModel = 0x10;
 inline constexpr std::uintptr_t RaidLockTs       = 0x18; // IPrimitiveModel<long>
 inline constexpr std::uintptr_t IsRaided         = 0x20; // IPrimitiveModel<bool>
-inline constexpr std::uintptr_t IsSlotsEmpty     = 0x28; // IPrimitiveModel<bool>
 }
 
 // ------------------------------------------------------------------
@@ -884,6 +939,7 @@ inline constexpr std::uintptr_t StorageSlots             = 0x38;
 inline constexpr std::uintptr_t Storages                 = 0x40;
 inline constexpr std::uintptr_t ShelvingSlots            = 0x48;
 inline constexpr std::uintptr_t Shelvings                = 0x50;
+inline constexpr std::uintptr_t CarGarage                = 0x58; // PlotCarGarageModel
 inline constexpr std::uintptr_t MoneyWorkbench           = 0x60;
 inline constexpr std::uintptr_t Doors                    = 0x80; // Dict<slot, BuilderDoorModel>
 inline constexpr std::uintptr_t DefenseBlockPublicModel  = 0xA8;
@@ -894,6 +950,7 @@ inline constexpr std::uintptr_t LaunderingCableModel     = 0xD0;
 
 namespace OutbuildingModel {
 inline constexpr std::uintptr_t DescriptionModel         = 0x10;
+inline constexpr std::uintptr_t CarGarage                = 0x38; // PlotCarGarageModel
 inline constexpr std::uintptr_t StorageSlots             = 0x48;
 inline constexpr std::uintptr_t Storages                 = 0x50;
 inline constexpr std::uintptr_t ShelvingSlots            = 0x58;
@@ -905,6 +962,20 @@ inline constexpr std::uintptr_t CargoExchangeWorkbenches = 0xB8;
 inline constexpr std::uintptr_t CryptoWorkbenchModels    = 0xC0;
 inline constexpr std::uintptr_t CargoProductionWorkbenches = 0xC8;
 inline constexpr std::uintptr_t CargoChargeWorkbenches   = 0xD0;
+}
+
+namespace PlotCarGarageModel {
+inline constexpr std::uintptr_t Cars = 0x10; // Dictionary<PlotCarSlotDescription, IPlotCarModel>
+inline constexpr std::uintptr_t DescriptionModel = 0x18; // DescriptionModel<LocationGarageDescription<PlotCarSlotDescription>>
+}
+
+namespace PlotCarModel {
+inline constexpr std::uintptr_t Data = 0x10; // PlotCarData
+}
+
+namespace PlotCarData {
+inline constexpr std::uintptr_t IsVehicleSpawned = 0x20; // IPrimitiveData<bool>
+inline constexpr std::uintptr_t Description = 0x28; // IPrimitiveData<CarDescription>
 }
 
 namespace CargoChargeWorkbenchesModel {
@@ -962,6 +1033,11 @@ inline constexpr std::uintptr_t Index = 0x18; // int32
 
 namespace DoorModelOffset {
 inline constexpr std::uintptr_t State = 0x30; // DoorStateModel
+}
+
+namespace BuilderDoorModel {
+inline constexpr std::uintptr_t DescriptionModel = 0x20; // DescriptionModel<LocationBuilderDoorDescription>
+inline constexpr std::uintptr_t DoorModel = 0x28;
 }
 
 namespace DoorStateModelOffset {
@@ -1087,6 +1163,10 @@ inline constexpr std::uintptr_t DescriptionPosition = 0x34;
 namespace ShelvingModel {
 inline constexpr std::uintptr_t DescriptionModel    = 0x18;
 inline constexpr std::uintptr_t DescriptionPosition = 0x20;
+}
+
+namespace LocationFurnitureDescription {
+inline constexpr std::uintptr_t Description = 0x18; // StorageDescription or ShelvingDescription
 }
 
 namespace CollectionTableModel {
@@ -1566,6 +1646,8 @@ inline constexpr std::uintptr_t EnvironmentPresets         = EnvironmentPresetsD
 inline constexpr std::uintptr_t BattleDistancesConfigs    = 0x827AE40;
 inline constexpr std::uintptr_t InventorySlot              = 0x82AE360;
 inline constexpr std::uintptr_t CumulativeCargoDescriptions = 0x822A550;
+inline constexpr std::uintptr_t StorageDescriptions         = 0x82AF320;
+inline constexpr std::uintptr_t ShelvingDescriptions         = 0x8271E00;
 inline constexpr std::uintptr_t BlindedEffect              = 0x81DC358; // new offset set
 }
 

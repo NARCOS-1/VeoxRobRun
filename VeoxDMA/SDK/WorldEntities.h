@@ -220,6 +220,19 @@ struct MoneyTableInfo {
     std::uint64_t timerObservedAtMs = 0;
 };
 
+enum class GarageSlotState { Unavailable, Empty, Parked, Spawned };
+
+struct GarageSlot {
+    int number = 0;
+    GarageSlotState state = GarageSlotState::Unavailable;
+    std::string carId;
+};
+
+struct CarGarageInfo {
+    bool slotsAvailable = false;
+    std::vector<GarageSlot> slots;
+};
+
 // House / plot info shared by the popup and the 3D overlay.
 struct BuildingInfo {
     std::string name;
@@ -229,7 +242,6 @@ struct BuildingInfo {
     bool doorsAvailable = false;
     bool moneyTableAvailable = false;
     bool isRaided = false;
-    bool isFusesEmpty = false;
     std::int64_t raidLockTs = 0;
     int doorCount = 0;
     int doorsOpen = 0;
@@ -239,6 +251,7 @@ struct BuildingInfo {
     bool furnitureUnavailable = false;
     std::vector<FurnitureSlot> furniture;
     std::optional<MoneyTableInfo> moneyTable;
+    std::optional<CarGarageInfo> carGarage;
 };
 
 struct PlotInfo {

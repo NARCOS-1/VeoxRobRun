@@ -3,6 +3,7 @@
 #include "RobRunReader.h"
 #include <array>
 #include <map>
+#include <string_view>
 
 namespace HouseInfo {
 
@@ -99,6 +100,36 @@ inline std::string FurnitureSummary(const RobRunWorld::BuildingInfo& building, c
 	return result;
 }
 
+inline std::vector<std::string> GarageLines(const RobRunWorld::BuildingInfo& building,
+	const LootFilterConfig& filter)
+{
+	using RobRunWorld::GarageSlotState;
+	if (!building.carGarage) return {};
+	const auto& garage = *building.carGarage;
+	if (!garage.slotsAvailable) return { "Car garage - Status unavailable" };
+	if (garage.slots.empty()) return { "Car garage - Empty" };
+
+	std::vector<std::string> lines;
+	lines.reserve(garage.slots.size());
+	for (const auto& slot : garage.slots) {
+		const char* status = "Status unavailable";
+		switch (slot.state) {
+		case GarageSlotState::Empty: status = "Empty"; break;
+		case GarageSlotState::Parked: status = "Parked in garage"; break;
+		case GarageSlotState::Spawned: status = "Spawned"; break;
+		case GarageSlotState::Unavailable: break;
+		}
+		auto line = "Garage slot " + std::to_string(slot.number) + " - " + status;
+		if (!slot.carId.empty()) {
+			const auto* item = filter.FindItemForEntity(RobRunWorld::Kind::Car, slot.carId);
+			const bool exact = item && (slot.carId == item->id || slot.carId == item->labelMatch);
+			line += " (" + std::string(exact ? item->displayName : slot.carId.c_str()) + ")";
+		}
+		lines.push_back(std::move(line));
+	}
+	return lines;
+}
+
 inline std::string CounterSummary(const RobRunWorld::MoneyTableInfo& table)
 {
 	if (table.counters.empty()) return table.countersAvailable ? "No banknote counters" : "Counters unavailable";
@@ -136,11 +167,21 @@ inline std::string WorkbenchProgress(const RobRunWorld::WorkbenchInfo& bench, st
 	return duration.empty() ? std::string{} : "Next output in " + duration;
 }
 
-inline std::string PlantLine(const RobRunWorld::PlantProgress& plant, const LootFilterConfig& filter)
+inline std::string PlantLine(const RobRunWorld::PlantProgress& plant, const LootFilterConfig& filter,
+	bool showLevel = false)
 {
 	std::string label = plant.slot >= 0 ? "Slot " + std::to_string(plant.slot + 1) + " - " : std::string{};
 	const auto* item = filter.FindItemForEntity(RobRunWorld::Kind::Cargo, plant.id);
 	label += item && (plant.id == item->id || plant.id == item->labelMatch) ? item->displayName : plant.id;
+	constexpr std::string_view growing = "bush_growing_";
+	constexpr std::string_view mature = "bush_mature_";
+	if (showLevel && ((plant.id.starts_with(growing) && plant.id.size() == growing.size() + 1) ||
+		(plant.id.starts_with(mature) && plant.id.size() == mature.size() + 1)) &&
+		plant.id.back() >= '1' && plant.id.back() <= '3') {
+		label += " (Level ";
+		label += plant.id.back();
+		label += ')';
+	}
 	label += " - ";
 	if (plant.ready) return label + "Ready";
 	if (plant.points >= 0 && plant.target > 0)
@@ -172,11 +213,7 @@ inline std::string BuildingLine(const RobRunWorld::BuildingInfo& b)
 {
 	if (b.name.empty()) return {};
 	std::string line = b.name;
-	if (b.hasDefense) {
-		line += !b.defenseAvailable ? "  [defence unavailable]" :
-			b.isFusesEmpty ? "  [no fuses]" : "  [armed]";
-		if (b.isRaided) line += "  RAIDED";
-	}
+	if (b.hasDefense && b.isRaided) line += "  RAIDED";
 	if (b.doorCount > 0)
 		line += "  doors:" + std::to_string(b.doorsOpen) + "/" + std::to_string(b.doorCount);
 	return line;
@@ -184,8 +221,6 @@ inline std::string BuildingLine(const RobRunWorld::BuildingInfo& b)
 
 struct DefenseSummary {
 	bool raided = false;
-	bool noFuses = true;
-	bool available = true;
 	bool raidLocked = false;
 	int doorCount = 0;
 	int doorsOpen = 0;
@@ -196,11 +231,7 @@ inline DefenseSummary SummarizeDefense(const RobRunWorld::PlotInfo& plot)
 	DefenseSummary summary;
 	summary.raidLocked = plot.mainBuilding.hasDefense && plot.mainBuilding.raidLockTs > 0;
 	const auto accumulate = [&](const RobRunWorld::BuildingInfo& building) {
-		if (building.hasDefense) {
-			summary.available &= building.defenseAvailable;
-			summary.raided |= building.isRaided;
-			summary.noFuses &= building.isFusesEmpty;
-		}
+		if (building.hasDefense) summary.raided |= building.isRaided;
 		summary.doorCount += building.doorCount;
 		summary.doorsOpen += building.doorsOpen;
 	};

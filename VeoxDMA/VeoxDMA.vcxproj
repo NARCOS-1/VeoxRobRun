@@ -211,6 +211,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClCompile Include="Esp\WeaponSprites.cpp" />
     <ClCompile Include="Esp\IconSprites.cpp" />
     <ClCompile Include="Esp\WorldEsp.cpp" />
+    <ClCompile Include="Esp\HouseExport.cpp" />
     <ClCompile Include="Misc\Colour.cpp" />
     <ClCompile Include="UI\VeoxMenu.cpp" />
     <ClCompile Include="UI\imgui_edited.cpp">
@@ -276,6 +277,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClInclude Include="Esp\Radar.h" />
     <ClInclude Include="Esp\WebRadar.h" />
     <ClInclude Include="Esp\HouseInfo.h" />
+    <ClInclude Include="Esp\HouseExport.h" />
     <ClInclude Include="Esp\WeaponSprites.h" />
     <ClInclude Include="Esp\IconSprites.h" />
     <ClInclude Include="Esp\WorldEsp.h" />

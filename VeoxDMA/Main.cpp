@@ -9,6 +9,7 @@
 #include "PlayerEsp.h"
 #include "WorldEsp.h"
 #include "Esp/Radar.h"
+#include "Esp/HouseExport.h"
 #include "Esp/WebRadar.h"
 #include "SDK/KillHistory.h"
 #include "DebugLog.h"
@@ -248,6 +249,8 @@ static bool g_ignoreBvhSurfacePressed = false;
 
 static void TickOverlay()
 {
+	HouseExport::SetAutoExport(ConfigInstance.World.HouseAutoExport);
+	HouseExport::SetGrowRoomPlantLevels(ConfigInstance.World.ShowGrowRoomPlantLevels);
 	if (g_pendingReattach.exchange(false))
 	{
 		Overlay::Notify("Re-attaching...", 0xFFFFCC44u, 2.f);
@@ -390,6 +393,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 	// Apply saved settings before starting background threads or drawing the menu.
 	SetStage("config");
 	ConfigFile::Load();
+	HouseExport::SetAutoExport(ConfigInstance.World.HouseAutoExport);
+	HouseExport::SetGrowRoomPlantLevels(ConfigInstance.World.ShowGrowRoomPlantLevels);
+	HouseExport::Start();
 	KillHistory::Start();
 	Diag("config loaded");
 	DLOG("Config loaded");
@@ -556,6 +562,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 	SkinChanger::Stop();
 	FovChanger::Reset();
 	RobRunReader::Shutdown();
+	HouseExport::Stop();
 	KillHistory::Stop();
 	g_shutdownComplete.store(true, std::memory_order_release);
 	return result;

@@ -80,6 +80,9 @@
     <ClCompile Include="Esp\WorldEsp.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="Esp\HouseExport.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Esp\Radar.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -179,6 +182,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Esp\WorldEsp.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Esp\HouseExport.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Esp\IconSprites.h">

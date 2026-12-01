@@ -337,7 +337,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Hide Teammates", 1, 0 }, { "Team Handling", 1, 0 }, { "Teammate Box", 1, 0 },
 	{ "Teammate Bones", 1, 0 }, { "Teammate Color", 1, 0 }, { "Mark Players as Team", 1, 0 },
 	{ "Hidden Player ESP", 1, 0 }, { "Box ESP", 1, 0 },
-	{ "Health", 1, 0 }, { "Distance", 1, 0 }, { "Snaplines", 1, 0 }, { "Snapline Origin", 1, 0 },
+	{ "Distance", 1, 0 }, { "Snaplines", 1, 0 }, { "Snapline Origin", 1, 0 },
 	{ "Player Aim Lines", 1, 0 }, { "Aim Line Length", 1, 0 },
 	{ "Aim Lines: Criminals", 1, 0 }, { "Aim Lines: Police", 1, 0 }, { "Aim Lines: Civilians", 1, 0 },
 	{ "Off-Screen Indicators", 1, 0 }, { "Head Hitbox Dot", 1, 0 }, { "Dot Radius", 1, 0 },
@@ -366,7 +366,6 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "In Vehicle Tag", 1, 2 },
 	{ "Crouching Tag", 1, 2 },
 	{ "Sprinting Tag", 1, 2 },
-	{ "Critical Health Tag", 1, 2 },
 	{ "Firing", 1, 2 }, { "Reloading", 1, 2 }, { "Armor", 1, 2 }, { "Armor Value", 1, 2 },
 	{ "Stamina", 1, 2 }, { "State Tag Colour", 1, 2 }, { "Name", 1, 2 }, { "Color names by role", 1, 2 },
 	{ "Criminal", 1, 2 }, { "Police", 1, 2 }, { "Civilian", 1, 2 }, { "Hubber", 1, 2 },
@@ -2335,7 +2334,6 @@ void DrawVisualsEsp()
 		ToggleRow("Enable Player ESP", &ConfigInstance.Player.EspEnabled);
 		ToggleRow("Hidden Player ESP", &ConfigInstance.Player.HiddenPlayerEsp);
 		ColorToggleRow("Box ESP", &ConfigInstance.Player.BoxEsp, ConfigInstance.Player.BoxColour);
-		ColorToggleRow("Health", &ConfigInstance.Player.Health, ConfigInstance.Player.HealthTextColour);
 		ColorToggleRow("Distance", &ConfigInstance.Player.Distance, ConfigInstance.Player.DistanceColour);
 		ColorToggleRow("Snaplines", &ConfigInstance.Player.Snaplines, ConfigInstance.Player.SnaplineColour);
 		if (ConfigInstance.Player.Snaplines)
@@ -2587,7 +2585,6 @@ void DrawVisualsStates()
 		ToggleRow("In Vehicle Tag", &ConfigInstance.Player.ShowInVehicleTag);
 		ToggleRow("Crouching Tag", &ConfigInstance.Player.ShowCrouchingTag);
 		ToggleRow("Sprinting Tag", &ConfigInstance.Player.ShowSprintingTag);
-		ToggleRow("Critical Health Tag", &ConfigInstance.Player.ShowCriticalHealthTag);
 		ColorRow("State Tag Colour", ConfigInstance.Player.StateColour);
 		EndCard();
 	}
@@ -4150,7 +4147,7 @@ void DrawSettingsOverlay()
 		SectionLabel("HUD & Performance");
 		ToggleRow("Show FPS", &ConfigInstance.Overlay.FPSEnabled);
 		ToggleRow("Status Panel", &ConfigInstance.Overlay.StatusPanel);
-		ImGui::SetItemTooltip("Shows the Player ESP, Skeleton, Health and Distance indicators. Drag the panel while this menu is open.");
+		ImGui::SetItemTooltip("Shows the Player ESP, Skeleton, and Distance indicators. Drag the panel while this menu is open.");
 		{
 			static const char* fontNames[kFontCount];
 			for (int i = 0; i < kFontCount; i++) fontNames[i] = g_fonts[i].name;

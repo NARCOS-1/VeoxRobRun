@@ -374,7 +374,6 @@ struct DetailCacheEntry {
     std::uint64_t stamp = 0;
     float health = -1.f;
     float maxHealth = -1.f;
-    float criticalHealth = -1.f;
     bool healthKnown = false;
     bool isDead = false;
     bool isSprinting = false;
@@ -1589,7 +1588,6 @@ static void ReadHealth(std::uintptr_t characterModel, EntityData& entity)
         std::uintptr_t healthWrapper;
         std::uintptr_t isDeadWrapper;
         std::int32_t maxAmount;
-        std::int32_t criticalHealth;
     } healthBlock{};
     if (RobRunMemory::ReadBytes(healthModel + rr::HealthModel::Health, &healthBlock, sizeof(healthBlock))) {
         float health = 0.f;
@@ -1601,8 +1599,6 @@ static void ReadHealth(std::uintptr_t characterModel, EntityData& entity)
         }
         if (healthBlock.maxAmount > 0 && healthBlock.maxAmount <= 100000)
             entity.maxHealth = static_cast<float>(healthBlock.maxAmount);
-        if (healthBlock.criticalHealth >= 0 && healthBlock.criticalHealth <= 100000)
-            entity.criticalHealth = static_cast<float>(healthBlock.criticalHealth);
     }
 
     const std::uintptr_t staminaModel = ReadPtr(
@@ -5410,7 +5406,7 @@ static void UpdateInternal()
             std::uint8_t   koHandcuffed{};
             std::uintptr_t weaponCurrent{};
             // phase 3: third level + blocks
-            struct { std::uintptr_t hw; std::uintptr_t dw; std::int32_t maxAmt; std::int32_t critHp; } hb{};
+            struct { std::uintptr_t hw; std::uintptr_t dw; std::int32_t maxAmt; } hb{};
             std::uintptr_t staminaW{};
             std::uintptr_t armorW{};
             std::uintptr_t pubHasArmorW{};
@@ -5628,8 +5624,6 @@ static void UpdateInternal()
                 }
                 if (s.hb.maxAmt > 0 && s.hb.maxAmt <= 100000)
                     det.maxHealth = static_cast<float>(s.hb.maxAmt);
-                if (s.hb.critHp >= 0 && s.hb.critHp <= 100000)
-                    det.criticalHealth = static_cast<float>(s.hb.critHp);
 
                 // Stamina / Armor
                 if (s.staminaW > 0x10000) det.stamina = static_cast<float>(s.staminaVal);
@@ -5828,7 +5822,6 @@ static void UpdateInternal()
             entity.isDead = detail.isDead;
             entity.health = detail.health;
             entity.maxHealth = detail.maxHealth;
-            entity.criticalHealth = detail.criticalHealth;
             entity.healthKnown = detail.healthKnown;
             entity.isSprinting = detail.isSprinting;
             entity.isCrouching = detail.isCrouching;

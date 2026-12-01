@@ -41,13 +41,12 @@ void OverlayNotify::Draw()
 	if (ConfigInstance.Overlay.StatusPanel && !Overlay::PanicActive())
 	{
 		const PlayerConfig& cfg = ConfigInstance.Player;
-		const StatusEntry entries[4] = {
+		const StatusEntry entries[] = {
 			{ "Player ESP", cfg.EspEnabled },
 			{ "Skeleton", cfg.EspEnabled && cfg.Skeleton },
-			{ "Health", cfg.EspEnabled && cfg.Health },
 			{ "Distance", cfg.EspEnabled && cfg.Distance },
 		};
-		constexpr int count = 4;
+		constexpr int count = IM_ARRAYSIZE(entries);
 
 		const float pad = 10.f;
 		const float dotR = 4.f;

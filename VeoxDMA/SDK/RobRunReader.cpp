@@ -14,6 +14,7 @@ extern void RequestReattach();
 #include "DebugLog.h"
 #include "Misc/Diag.h"
 #include "Overlay.h"
+#include "Esp/HouseExport.h"
 #include "Esp/WebRadar.h"
 #include <atomic>
 #include <algorithm>
@@ -105,6 +106,14 @@ static std::uint64_t fullResolveStamp = 0;
 static std::string cachedLocationId;
 static std::mutex locationMutex;
 static std::uint64_t locationStamp = 0;
+// No value before the first map is resolved. Zero means the live root confirmed an exit.
+static std::optional<std::uintptr_t> houseMapBattle;
+
+static void SetHouseMapBattle(std::uintptr_t battle)
+{
+    houseMapBattle = battle;
+    if (HouseExport::TrackBattle(battle)) locationStamp = 0;
+}
 
 struct RoleCacheEntry {
     int roleId = 0;
@@ -202,6 +211,7 @@ static bool CheckGameProcessAlive(bool force = false)
                  attachedPid, static_cast<unsigned long>(livePid));
             std::printf("[Reader] ROB RUN.exe restarted/closed (pid %d -> %lu) — auto re-attaching...\n",
                 attachedPid, static_cast<unsigned long>(livePid));
+            SetHouseMapBattle(0);
             RequestReattach();
         }
         return false;
@@ -364,7 +374,6 @@ struct DetailCacheEntry {
     std::uint64_t stamp = 0;
     float health = -1.f;
     float maxHealth = -1.f;
-    float criticalHealth = -1.f;
     bool healthKnown = false;
     bool isDead = false;
     bool isSprinting = false;
@@ -1093,6 +1102,7 @@ void Shutdown()
         g_workerThread.join();
     if (g_worldWorkerThread.joinable())
         g_worldWorkerThread.join();
+    HouseExport::Detach();
     KillHistory::Detach();
     g_publicIdBattle = 0;
     g_localPublicId = 0;
@@ -1193,6 +1203,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     fallbackViewProjectionValid = false;
     { std::lock_guard<std::mutex> lk(locationMutex); cachedLocationId.clear(); }
     locationStamp = 0;
+    houseMapBattle.reset();
 
     g_renderCameraModel.store(0, std::memory_order_relaxed);
     {
@@ -1325,6 +1336,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                         }
                     }
                     if (be > 0x10000 && sessionGeneration == gen) {
+                        const auto exportToken = HouseExport::ScanToken(bm, be);
                         auto plots = std::make_shared<RobRunWorld::PlotState>();
                         const auto snapshot = GetSnapshot();
                         const Vector3 localPosition = snapshot ? snapshot->localPosition : Vector3{};
@@ -1341,7 +1353,11 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                         auto radar = previousRadar ? std::make_shared<RobRunWorld::PlotState>(*previousRadar)
                             : std::make_shared<RobRunWorld::PlotState>();
                         if (!plotsOk) plots = std::make_shared<RobRunWorld::PlotState>();
-                        radar->Remember(*plots, GetTickCount64());
+                        const auto observedAt = GetTickCount64();
+                        radar->Remember(*plots, observedAt);
+                        if (snapshot && snapshot->battleModel == bm && snapshot->sessionGeneration == gen &&
+                            sessionGeneration == gen && cachedBattleModel == bm && cachedBattleEntities == be)
+                            HouseExport::Remember(exportToken, *plots, snapshot.get(), observedAt);
                         {
                             std::lock_guard<std::mutex> lock(g_worldMutex);
                             if (sessionGeneration == gen) {
@@ -1477,14 +1493,16 @@ static std::uintptr_t ResolveGameViaGom()
 }
 
 // --- Verified root chain -------------------------------------------------
-static std::uintptr_t ResolveBattleModel(std::uintptr_t game)
+static std::uintptr_t ResolveBattleModel(std::uintptr_t game, bool& fromGameModel)
 {
     if (game > 0x10000 && IsClass(game, "Game")) {
         const std::uintptr_t gameModel = ReadPtr(game + rr::Game::GameModel);
         if (IsClass(gameModel, "GameModel")) {
             const std::uintptr_t battleModel = ReadPtr(gameModel + rr::GameModel::BattleModel);
-            if (IsClass(battleModel, "BattleModel"))
+            if (IsClass(battleModel, "BattleModel")) {
+                fromGameModel = true;
                 return battleModel;
+            }
         }
     }
 
@@ -1570,7 +1588,6 @@ static void ReadHealth(std::uintptr_t characterModel, EntityData& entity)
         std::uintptr_t healthWrapper;
         std::uintptr_t isDeadWrapper;
         std::int32_t maxAmount;
-        std::int32_t criticalHealth;
     } healthBlock{};
     if (RobRunMemory::ReadBytes(healthModel + rr::HealthModel::Health, &healthBlock, sizeof(healthBlock))) {
         float health = 0.f;
@@ -1582,8 +1599,6 @@ static void ReadHealth(std::uintptr_t characterModel, EntityData& entity)
         }
         if (healthBlock.maxAmount > 0 && healthBlock.maxAmount <= 100000)
             entity.maxHealth = static_cast<float>(healthBlock.maxAmount);
-        if (healthBlock.criticalHealth >= 0 && healthBlock.criticalHealth <= 100000)
-            entity.criticalHealth = static_cast<float>(healthBlock.criticalHealth);
     }
 
     const std::uintptr_t staminaModel = ReadPtr(
@@ -2874,16 +2889,21 @@ static void RevalidateSession()
         {
             std::uintptr_t liveBattleModel = 0;
             if (TargetProcess.ReadFresh(liveGameModel + rr::GameModel::BattleModel, &liveBattleModel, sizeof(liveBattleModel))) {
-                if (liveBattleModel != cachedBattleModel) {
-                    DLOG("ReaderRoot: BattleModel changed 0x%llx -> 0x%llx, refreshing DMA caches",
-                         (unsigned long long)cachedBattleModel, (unsigned long long)liveBattleModel);
-                    MaybeRefreshDmaCaches("battleModelChanged", 0);
-                    cachedBattleModel = (liveBattleModel > 0x10000 && IsClass(liveBattleModel, "BattleModel"))
+                const bool readerChanged = liveBattleModel != cachedBattleModel;
+                if (readerChanged || houseMapBattle != liveBattleModel) {
+                    const auto verified = liveBattleModel > 0x10000 && IsClass(liveBattleModel, "BattleModel")
                         ? liveBattleModel : 0;
-                    cachedBattleEntities = 0;
-                    cachedUpdater = 0;
-                    cachedCameraModel = 0;
-                    cachedLocalCharacter = 0;
+                    if (liveBattleModel <= 0x10000 || verified) SetHouseMapBattle(verified);
+                    if (readerChanged) {
+                        DLOG("ReaderRoot: BattleModel changed 0x%llx -> 0x%llx, refreshing DMA caches",
+                             (unsigned long long)cachedBattleModel, (unsigned long long)liveBattleModel);
+                        MaybeRefreshDmaCaches("battleModelChanged", 0);
+                        cachedBattleEntities = 0;
+                        cachedBattleModel = verified;
+                        cachedUpdater = 0;
+                        cachedCameraModel = 0;
+                        cachedLocalCharacter = 0;
+                    }
                 }
             }
         }
@@ -4257,6 +4277,98 @@ static void ReadFastVehicles()
     }
 }
 
+static std::string ReadHouseExportText(std::uintptr_t address)
+{
+    std::wstring text;
+    if (RobRunMemory::ReadString(ReadPtrFresh(address), text, 128) &&
+        std::none_of(text.begin(), text.end(), [](wchar_t c) { return c < L' ' || c == 0x7F; }))
+        return RobRunMemory::WideToUtf8(text);
+    return {};
+}
+
+static std::string ReadHouseSettlementName(std::uintptr_t game, std::uintptr_t battle,
+    std::uintptr_t sector, std::uintptr_t settlement)
+{
+    if (!game || !sector || !settlement) return {};
+    const auto gameModel = ReadPtrFresh(game + rr::Game::GameModel);
+    if (!IsClass(gameModel, "GameModel") ||
+        ReadPtrFresh(gameModel + rr::GameModel::BattleModel) != battle) return {};
+    const auto global = ReadPtrFresh(gameModel + rr::GameModel::GlobalModel);
+    if (!IsClass(global, "GlobalModel")) return {};
+    const auto info = ReadPtrFresh(global + rr::GlobalModel::RealmInfoModel);
+    if (!IsClass(info, "RealmInfoModel")) return {};
+    const auto data = ReadPtrFresh(info + rr::RealmInfoModel::Data);
+    if (!IsClass(data, "RealmInfoData")) return {};
+    const auto owned = ReadPtrFresh(data + rr::RealmInfoData::OwnedSettlements);
+    if (!IsClass(owned, "RealmOwnedSettlementsData")) return {};
+
+    const auto find = [](std::uintptr_t dictionary, std::uintptr_t key, int maxCount) {
+        std::vector<RobRunMemory::RefDictEntry> entries;
+        if (!RobRunMemory::ReadDictRefFresh(dictionary, entries, maxCount)) return std::uintptr_t{0};
+        const auto match = std::find_if(entries.begin(), entries.end(),
+            [key](const auto& entry) { return entry.key == key; });
+        return match == entries.end() ? std::uintptr_t{0} : match->value;
+    };
+    const auto sectorData = find(ReadPtrFresh(owned + rr::RealmOwnedSettlementsData::Items), sector, 32);
+    if (!IsClass(sectorData, "SectorOwnedSettlementsData")) return {};
+    const auto record = find(ReadPtrFresh(sectorData + rr::SectorOwnedSettlementsData::Items), settlement, 256);
+    if (!IsClass(record, "OwnedSettlementData")) return {};
+    const auto name = ReadPtrFresh(record + rr::OwnedSettlementData::SettlementName);
+    return IsClass(name, "SettlementNameData") ?
+        ReadHouseExportText(name + rr::PrimitiveData::value) : std::string{};
+}
+
+static HouseExport::Area ReadHouseExportArea(std::uintptr_t game, std::uintptr_t battle,
+    std::uintptr_t entities, std::string_view map)
+{
+    const auto readId = [](std::uintptr_t object, const char* type) {
+        return IsClass(object, type) ? ReadHouseExportText(object + rr::IdentifiedBase::Id) : std::string{};
+    };
+    HouseExport::Area area;
+    const auto sector = ReadPtrFresh(entities + rr::BattleEntitiesModel::Sector);
+    area.sector = readId(sector, "SectorDescription");
+    area.id = readId(ReadPtrFresh(entities + rr::BattleEntitiesModel::Location), "LocationDescription");
+
+    if (map == "settlement" || area.id == "settlement") {
+        const auto room = ReadPtrFresh(battle + rr::BattleModel::BattleRoomModel);
+        if (!IsClass(room, "RegionUserBattleRoomModel")) return area;
+        const auto readRoomReference = [&](std::uintptr_t offset) {
+            const auto wrapper = ReadPtrFresh(room + offset);
+            const auto type = Il2Cpp::ClassNameOf(wrapper);
+            return type.starts_with("ReferenceData") || type.starts_with("NullablePrimitiveData") ?
+                ReadPtrFresh(wrapper + rr::PrimitiveData::value) : std::uintptr_t{0};
+        };
+        const auto roomSector = readRoomReference(rr::RegionUserBattleRoomModel::Sector);
+        if (!IsClass(roomSector, "SectorDescription") || (!area.sector.empty() && roomSector != sector))
+            return area;
+        if (area.sector.empty()) area.sector = readId(roomSector, "SectorDescription");
+        const auto settlement = readRoomReference(rr::RegionUserBattleRoomModel::Settlement);
+        area.hex = readId(settlement, "SettlementDescription");
+        if (area.hex.empty()) return area;
+        area.name = ReadHouseSettlementName(game, battle, roomSector, settlement);
+        return area;
+    }
+
+    const auto updater = g_battleUpdater.load(std::memory_order_relaxed);
+    if (!updater) return area;
+    const auto cinematic = ReadPtrFresh(updater + rr::BattleUpdater::CinematicUpdater);
+    if (!IsClass(cinematic, "BattleCinematicUpdater") ||
+        ReadPtrFresh(cinematic + rr::BattleCinematicUpdater::BattleModel) != battle) return area;
+    const auto nameUpdater = ReadPtrFresh(cinematic + rr::BattleCinematicUpdater::LocationNameUpdater);
+    std::uint8_t showed = 0;
+    if (!IsClass(nameUpdater, "LocationNameUpdater") ||
+        !RobRunMemory::ReadBytesFresh(nameUpdater + rr::LocationNameUpdater::Showed, &showed, sizeof(showed)) ||
+        !showed) return area;
+    const auto view = ReadPtrFresh(nameUpdater + rr::LocationNameUpdater::View);
+    if (!IsClass(view, "LocationNameView")) return area;
+    const auto label = ReadPtrFresh(view + rr::LocationNameView::Name);
+    if (!IsClass(label, "TextLabel`1")) return area;
+    const auto argument = ReadPtrFresh(label + rr::TextLabelT::Argument);
+    if (IsClass(argument, "Box`1") && IsClass(ReadPtrFresh(argument + rr::LocalizationBoxT::Value), "String"))
+        area.name = ReadHouseExportText(argument + rr::LocalizationBoxT::Value);
+    return area;
+}
+
 static void UpdateInternal()
 {
     const std::uint64_t tPassStart = SteadyMicros();
@@ -4333,8 +4445,12 @@ static void UpdateInternal()
 
     if (uiCount <= 3) DLOG("UpdateInternal #%d: game=0x%llx", uiCount, (unsigned long long)cachedGame);
 
-    if (!cachedBattleModel)
-        cachedBattleModel = ResolveBattleModel(cachedGame);
+    if (!cachedBattleModel) {
+        bool fromGameModel = false;
+        const auto resolved = ResolveBattleModel(cachedGame, fromGameModel);
+        if (resolved && (fromGameModel || !houseMapBattle)) SetHouseMapBattle(resolved);
+        cachedBattleModel = resolved;
+    }
 
     // Unity swaps BattleModel and BattleEntitiesModel on every map load. The old
     // objects are freed but still pass a class check, so a stale pointer looks
@@ -4346,25 +4462,29 @@ static void UpdateInternal()
     const bool mapCheckDue = (nowTick - lastMapCheck) >= 2000;
     if (mapCheckDue) lastMapCheck = nowTick;
     if (cachedGame && mapCheckDue) {
-        const std::uintptr_t gameModel = ReadPtrFresh(cachedGame + rr::Game::GameModel);
-        const std::uintptr_t freshBattle = gameModel > 0x10000
-            ? ReadPtrFresh(gameModel + rr::GameModel::BattleModel) : 0;
+        std::uintptr_t gameModel = 0;
+        std::uintptr_t freshBattle = 0;
+        const bool readMapRoot = TargetProcess.ReadFresh(cachedGame + rr::Game::GameModel, &gameModel, sizeof(gameModel)) &&
+            (gameModel <= 0x10000 || TargetProcess.ReadFresh(gameModel + rr::GameModel::BattleModel,
+                &freshBattle, sizeof(freshBattle)));
         // Hysteresis: only adopt a new model once the same pointer shows up on two
         // consecutive updates. Without this a transient read or a fallback-resolved
         // pointer would be treated as a map change and clear the world every frame.
         static std::uintptr_t pendingBattle = 0;
         static int pendingBattleHits = 0;
         static int emptyBattleHits = 0;
-        if (freshBattle > 0x10000 && freshBattle != cachedBattleModel) {
+        if (readMapRoot && freshBattle > 0x10000 && freshBattle != cachedBattleModel) {
             emptyBattleHits = 0;
             if (freshBattle == pendingBattle) ++pendingBattleHits;
             else { pendingBattle = freshBattle; pendingBattleHits = 1; }
-        } else if (freshBattle <= 0x10000 && cachedBattleModel > 0x10000) {
+        } else if (readMapRoot && freshBattle <= 0x10000 &&
+            (cachedBattleModel > 0x10000 || houseMapBattle.value_or(0) > 0x10000)) {
             pendingBattle = 0;
             pendingBattleHits = 0;
             if (++emptyBattleHits >= 2) {
                 DLOG("ReaderRoot: BattleModel cleared on scene exit (gameModel=0x%llx)",
                      (unsigned long long)gameModel);
+                SetHouseMapBattle(0);
                 cachedBattleModel = 0;
                 cachedBattleEntities = 0;
                 cachedUpdater = 0;
@@ -4382,13 +4502,16 @@ static void UpdateInternal()
             pendingBattle = 0;
             pendingBattleHits = 0;
             emptyBattleHits = 0;
+            if (readMapRoot && freshBattle > 0x10000 && houseMapBattle != freshBattle &&
+                IsClass(freshBattle, "BattleModel")) SetHouseMapBattle(freshBattle);
         }
-        if (freshBattle > 0x10000 && freshBattle != cachedBattleModel && pendingBattleHits >= 2 &&
+        if (readMapRoot && freshBattle > 0x10000 && freshBattle != cachedBattleModel && pendingBattleHits >= 2 &&
             IsClass(freshBattle, "BattleModel")) {
             DLOG("ReaderRoot: BattleModel changed 0x%llx -> 0x%llx (state change)",
                  (unsigned long long)cachedBattleModel, (unsigned long long)freshBattle);
-            cachedBattleModel = freshBattle;
+            SetHouseMapBattle(freshBattle);
             cachedBattleEntities = 0;
+            cachedBattleModel = freshBattle;
             cachedUpdater = 0;
             cachedLocalCharacter = 0;
             cachedCameraModel = 0;
@@ -4414,6 +4537,7 @@ static void UpdateInternal()
                 cachedBattleEntities = freshEntities;
                 cachedLocalCharacter = 0;
                 worldRefreshStamp = 0;
+                locationStamp = 0;
             }
         }
     }
@@ -4455,9 +4579,10 @@ static void UpdateInternal()
         if (battleEntitiesRetryCountdown <= 0) {
             const std::uintptr_t candidate = ReadPtrFresh(
                 cachedBattleModel + rr::BattleModel::BattleEntitiesModel);
-            if (IsClass(candidate, "BattleEntitiesModel"))
+            if (IsClass(candidate, "BattleEntitiesModel")) {
                 cachedBattleEntities = candidate;
-            else
+                locationStamp = 0;
+            } else
                 battleEntitiesRetryCountdown = 15;
         } else {
             --battleEntitiesRetryCountdown;
@@ -4481,34 +4606,39 @@ static void UpdateInternal()
         const std::uint64_t locNow = GetTickCount64();
         if (locationStamp == 0 || locNow - locationStamp >= 5000) {
             locationStamp = locNow;
-            const std::uintptr_t settings = ReadPtr(
-                cachedBattleModel + rr::BattleModel::BattleSettings);
+            const auto battle = cachedBattleModel.load(std::memory_order_relaxed);
+            std::optional<std::string> id;
+            const auto settings = ReadPtr(battle + rr::BattleModel::BattleSettings);
             if (settings > 0x10000) {
                 const std::uintptr_t idStr = ReadPtr(
                     settings + rr::BattleSettingsDescription::Id);
                 std::wstring wide;
-                if (RobRunMemory::ReadString(idStr, wide)) {
-                    std::string id = RobRunMemory::WideToUtf8(wide);
-                    bool mapChanged = false;
-                    {
-                        std::lock_guard<std::mutex> lk(locationMutex);
-                        if (id != cachedLocationId) {
-                            DLOG("Location: '%s' -> '%s'", cachedLocationId.c_str(), id.c_str());
-                            mapChanged = !cachedLocationId.empty() && !id.empty();
-                        }
-                        cachedLocationId = std::move(id);
+                if (RobRunMemory::ReadString(idStr, wide))
+                    id = RobRunMemory::WideToUtf8(wide);
+            }
+            const std::string_view map = id ? std::string_view(*id) : std::string_view{};
+            HouseExport::SetScanSource(battle, cachedBattleEntities, map,
+                ReadHouseExportArea(cachedGame, battle, cachedBattleEntities, map));
+            if (id) {
+                bool mapChanged = false;
+                {
+                    std::lock_guard<std::mutex> lk(locationMutex);
+                    if (*id != cachedLocationId) {
+                        DLOG("Location: '%s' -> '%s'", cachedLocationId.c_str(), id->c_str());
+                        mapChanged = !cachedLocationId.empty() && !id->empty();
                     }
-                    if (mapChanged) {
-                        MarkSessionChanged();
-                        MaybeRefreshDmaCaches("locationChanged", 0);
-                        cachedViews.clear();
-                        cachedViewOwner.clear();
-                        viewOwnerMisses.clear();
-                        rigCache.clear();
-                        viewRefreshStamp = 0;
-                        slotRefreshStamp = 0;
-                        fullResolveStamp = 0;
-                    }
+                    cachedLocationId = std::move(*id);
+                }
+                if (mapChanged) {
+                    MarkSessionChanged();
+                    MaybeRefreshDmaCaches("locationChanged", 0);
+                    cachedViews.clear();
+                    cachedViewOwner.clear();
+                    viewOwnerMisses.clear();
+                    rigCache.clear();
+                    viewRefreshStamp = 0;
+                    slotRefreshStamp = 0;
+                    fullResolveStamp = 0;
                 }
             }
         }
@@ -5276,7 +5406,7 @@ static void UpdateInternal()
             std::uint8_t   koHandcuffed{};
             std::uintptr_t weaponCurrent{};
             // phase 3: third level + blocks
-            struct { std::uintptr_t hw; std::uintptr_t dw; std::int32_t maxAmt; std::int32_t critHp; } hb{};
+            struct { std::uintptr_t hw; std::uintptr_t dw; std::int32_t maxAmt; } hb{};
             std::uintptr_t staminaW{};
             std::uintptr_t armorW{};
             std::uintptr_t pubHasArmorW{};
@@ -5494,8 +5624,6 @@ static void UpdateInternal()
                 }
                 if (s.hb.maxAmt > 0 && s.hb.maxAmt <= 100000)
                     det.maxHealth = static_cast<float>(s.hb.maxAmt);
-                if (s.hb.critHp >= 0 && s.hb.critHp <= 100000)
-                    det.criticalHealth = static_cast<float>(s.hb.critHp);
 
                 // Stamina / Armor
                 if (s.staminaW > 0x10000) det.stamina = static_cast<float>(s.staminaVal);
@@ -5694,7 +5822,6 @@ static void UpdateInternal()
             entity.isDead = detail.isDead;
             entity.health = detail.health;
             entity.maxHealth = detail.maxHealth;
-            entity.criticalHealth = detail.criticalHealth;
             entity.healthKnown = detail.healthKnown;
             entity.isSprinting = detail.isSprinting;
             entity.isCrouching = detail.isCrouching;

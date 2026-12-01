@@ -233,7 +233,7 @@ static ImU32 ColourFor(RobRunWorld::Kind kind)
 }
 
 static void DrawWorkbench(ImDrawList* dl, ImVec2& cursor, ImFont* font, float fs,
-	const RobRunWorld::WorkbenchInfo& workbench, bool showContents)
+	const RobRunWorld::WorkbenchInfo& workbench, bool showContents, bool showPlantLevels)
 {
 	Esp::DrawOutlinedText(dl, cursor, IM_COL32(175, 220, 255, 255), font, fs,
 		HouseInfo::WorkbenchName(workbench.kind));
@@ -243,7 +243,7 @@ static void DrawWorkbench(ImDrawList* dl, ImVec2& cursor, ImFont* font, float fs
 		Esp::DrawOutlinedText(dl, cursor, IM_COL32(175, 220, 255, 255), font, fs, progress.c_str());
 		cursor.y += fs + 2.f;
 	}
-	if (!showContents) return;
+	if (!showContents && (!showPlantLevels || workbench.plants.empty())) return;
 
 	const auto drawContent = [&](const char* text, ImU32 color) {
 		Esp::DrawOutlinedText(dl, ImVec2(cursor.x + 10.f, cursor.y), color, font, fs, text);
@@ -253,7 +253,8 @@ static void DrawWorkbench(ImDrawList* dl, ImVec2& cursor, ImFont* font, float fs
 	if (!workbench.plants.empty()) {
 		const std::size_t shown = std::min<std::size_t>(workbench.plants.size(), 2);
 		for (std::size_t i = 0; i < shown; ++i)
-			drawContent(HouseInfo::PlantLine(workbench.plants[i], filter).c_str(), IM_COL32(235, 235, 235, 255));
+			drawContent(HouseInfo::PlantLine(workbench.plants[i], filter, showPlantLevels).c_str(),
+				IM_COL32(235, 235, 235, 255));
 		if (workbench.plants.size() > shown)
 			drawContent(("+" + std::to_string(workbench.plants.size() - shown) + " more").c_str(), IM_COL32(190, 190, 190, 255));
 		if (!workbench.contentsAvailable)
@@ -393,13 +394,15 @@ static std::unordered_set<int> DrawWorkbenchLabels(const RobRunWorld::PlotState&
 		const auto drawRoom = [&](const RobRunWorld::BuildingInfo& room) {
 			for (const auto& workbench : room.workbenches) {
 				if (!config.ShowWorkbenchLabels) break;
+				const bool showPlantLevels = config.ShowGrowRoomPlantLevels &&
+					workbench.kind == RobRunWorld::WorkbenchKind::GrowthTable;
 				if (!workbench.hasPosition ||
 					(workbench.entityId >= 0 && drawn.contains(workbench.entityId))) continue;
 				Vector2 screen;
 				if (!project(workbench.position, screen)) continue;
 
 				ImVec2 cursor(screen.x + 6.f, screen.y);
-				DrawWorkbench(dl, cursor, font, fs, workbench, config.ShowWorkbenchContents);
+				DrawWorkbench(dl, cursor, font, fs, workbench, config.ShowWorkbenchContents, showPlantLevels);
 				if (workbench.entityId >= 0) drawn.insert(workbench.entityId);
 			}
 			for (const auto& slot : room.furniture) {
@@ -828,8 +831,6 @@ void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 			if (entity.kind == RobRunWorld::Kind::Container &&
 				ConfigInstance.World.ShowEmpty && entity.hasEmptyFlag) {
 				label += entity.empty ? " [empty]" : " [loot]";
-			} else if (entity.kind == RobRunWorld::Kind::DefenseBlock && entity.hasEmptyFlag) {
-				label += entity.empty ? " [empty]" : " [armed]";
 			}
 
 			// Game rarity (RarityItem: 1 Common .. 5 Legendary, 6 Exotic) wins;
@@ -895,8 +896,7 @@ static void DrawBuildingLine(ImDrawList* dl, ImVec2& cursor, float indent,
 	const std::string line = HouseInfo::BuildingLine(b);
 	if (line.empty()) return;
 
-	const ImU32 col = b.isRaided ? IM_COL32(255, 80, 80, 255) :
-		(b.isFusesEmpty ? IM_COL32(255, 200, 60, 255) : IM_COL32(200, 255, 200, 255));
+	const ImU32 col = b.isRaided ? IM_COL32(255, 80, 80, 255) : IM_COL32(200, 255, 200, 255);
 	Esp::DrawOutlinedText(dl, ImVec2(cursor.x + indent, cursor.y), col, font, fs, line.c_str());
 	cursor.y += fs + 2.f;
 }
@@ -920,8 +920,7 @@ void DrawHouseDetailsContent(const RobRunWorld::PlotInfo& plot,
 		" [" + std::to_string(distance) + "m]");
 	if (plot.lastSeen) line(HouseInfo::LastSeenLabel(plot, now));
 	const auto defense = HouseInfo::SummarizeDefense(plot);
-	line(std::string(defense.raided ? "Raided" : "Not raided") + "  /  " +
-		(!defense.available ? "Fuse state unavailable" : defense.noFuses ? "No fuses" : "Fuses armed") + "  /  Doors " +
+	line(std::string(defense.raided ? "Raided" : "Not raided") + "  /  Doors " +
 		std::to_string(defense.doorsOpen) + "/" + std::to_string(defense.doorCount) + " open");
 	if (defense.raidLocked) line("Raid locked");
 	const auto building = [&](const RobRunWorld::BuildingInfo& room) {
@@ -929,6 +928,8 @@ void DrawHouseDetailsContent(const RobRunWorld::PlotInfo& plot,
 		ImGui::Separator();
 		line(HouseInfo::BuildingLine(room));
 		ImGui::Indent();
+		for (const auto& garage : HouseInfo::GarageLines(room, filter))
+			line(garage);
 		if (room.moneyTable) {
 			const auto& table = *room.moneyTable;
 			line("Money Table  |  " + HouseInfo::MoneyStatus(table,
@@ -943,8 +944,10 @@ void DrawHouseDetailsContent(const RobRunWorld::PlotInfo& plot,
 			if (!progress.empty()) line(progress);
 			if (bench.processingCount > 0) line(std::to_string(bench.processingCount) + " in progress");
 			if (bench.outputsLeft > 0) line(std::to_string(bench.outputsLeft) + " outputs remaining");
-			if (showContents)
-				for (const auto& plant : bench.plants) line(HouseInfo::PlantLine(plant, filter));
+			const bool showPlantLevels = ConfigInstance.World.ShowGrowRoomPlantLevels &&
+				bench.kind == RobRunWorld::WorkbenchKind::GrowthTable;
+			if (showContents || showPlantLevels)
+				for (const auto& plant : bench.plants) line(HouseInfo::PlantLine(plant, filter, showPlantLevels));
 			if (showContents && (!bench.cargo.empty() || !bench.contentsAvailable || !bench.processingCount))
 				cargo(bench.cargo, bench.contentsAvailable);
 		}
@@ -1067,18 +1070,11 @@ void DrawHouseInfo(const RobRunReader::Snapshot* snapshot)
 		cursor.y += lineH;
 
 		std::string raidStatus = defense.raided ? "Raided" : "Not raided";
-		std::string fuseStatus = !defense.available ? "Fuse state unavailable" :
-			defense.noFuses ? "No fuses" : "Fuses armed";
 		std::string doorStatus = "Doors: " + std::to_string(defense.doorsOpen) + "/" + std::to_string(defense.doorCount) + " open";
 
 		Esp::DrawOutlinedText(dl, ImVec2(cursor.x + indent, cursor.y),
 			defense.raided ? IM_COL32(255, 80, 80, 255) : IM_COL32(200, 255, 200, 255),
 			font, fs, raidStatus.c_str());
-		cursor.y += lineH;
-
-		Esp::DrawOutlinedText(dl, ImVec2(cursor.x + indent, cursor.y),
-			defense.noFuses ? IM_COL32(255, 200, 60, 255) : IM_COL32(200, 255, 200, 255),
-			font, fs, fuseStatus.c_str());
 		cursor.y += lineH;
 
 		if (defense.raidLocked) {
@@ -1106,6 +1102,8 @@ void DrawHouseInfo(const RobRunReader::Snapshot* snapshot)
 					IM_COL32(235, 235, 235, 255), font, fs, detail.c_str());
 				cursor.y += lineH;
 			};
+			for (const auto& line : HouseInfo::GarageLines(room, ConfigInstance.LootFilter))
+				drawDetail(line);
 			if (room.moneyTable)
 				drawDetail("Money Table  |  " + HouseInfo::MoneyStatus(*room.moneyTable, GetTickCount64()));
 			drawDetail(HouseInfo::FurnitureSummary(room, ConfigInstance.LootFilter));
@@ -1114,6 +1112,9 @@ void DrawHouseInfo(const RobRunReader::Snapshot* snapshot)
 				const auto progress = HouseInfo::WorkbenchProgress(bench, GetTickCount64());
 				drawDetail(std::string(HouseInfo::WorkbenchName(bench.kind)) +
 					(progress.empty() ? "" : "  |  " + progress));
+				if (cfg.ShowGrowRoomPlantLevels && bench.kind == RobRunWorld::WorkbenchKind::GrowthTable)
+					for (const auto& plant : bench.plants)
+						drawDetail(HouseInfo::PlantLine(plant, ConfigInstance.LootFilter, true));
 			}
 		};
 		drawRoom(best->mainBuilding);

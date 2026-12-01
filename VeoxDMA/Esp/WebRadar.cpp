@@ -527,8 +527,12 @@ json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 			json benches = json::array();
 			for (const auto& bench : building.workbenches) {
 				json plants = json::array();
-				for (const auto& plant : bench.plants)
+				json plantsWithLevels = json::array();
+				for (const auto& plant : bench.plants) {
 					plants.push_back(HouseInfo::PlantLine(plant, filter));
+					if (bench.kind == RobRunWorld::WorkbenchKind::GrowthTable)
+						plantsWithLevels.push_back(HouseInfo::PlantLine(plant, filter, true));
+				}
 				benches.push_back({
 					{ "id", bench.entityId },
 					{ "name", HouseInfo::WorkbenchName(bench.kind) },
@@ -537,6 +541,7 @@ json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 					{ "contentsAvailable", bench.contentsAvailable },
 					{ "readyAtMs", bench.readyAtMs }, { "outputsLeft", bench.outputsLeft },
 					{ "processingCount", bench.processingCount }, { "plants", std::move(plants) },
+					{ "plantsWithLevels", std::move(plantsWithLevels) },
 					{ "timerObservedAtMs", plot.lastSeen ? bench.timerObservedAtMs : 0 }
 				});
 			}
@@ -561,7 +566,8 @@ json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 				};
 			}
 			buildings.push_back({
-				{ "line", line }, { "raided", building.isRaided }, { "noFuses", building.isFusesEmpty },
+				{ "line", line }, { "raided", building.isRaided },
+				{ "garage", HouseInfo::GarageLines(building, filter) },
 				{ "isWorkbenchRoom", building.isWorkbenchRoom },
 				{ "workbenchesUnavailable", building.workbenchesUnavailable }, { "workbenches", std::move(benches) },
 				{ "furnitureUnavailable", building.furnitureUnavailable }, { "furniture", std::move(furniture) },
@@ -575,8 +581,8 @@ json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 		houses.push_back({
 			{ "id", plot.plotId }, { "slot", plot.slotIndex }, { "owner", HouseInfo::OwnerLabel(plot, snapshot.entities) },
 			{ "position", { plot.position.x, plot.position.y, plot.position.z } },
-			{ "raided", defense.raided }, { "noFuses", defense.noFuses }, { "raidLocked", defense.raidLocked },
-			{ "defenseAvailable", defense.available }, { "lastSeen", plot.lastSeen }, { "observedAtMs", plot.observedAtMs },
+			{ "raided", defense.raided }, { "raidLocked", defense.raidLocked },
+			{ "lastSeen", plot.lastSeen }, { "observedAtMs", plot.observedAtMs },
 			{ "doorsOpen", defense.doorsOpen }, { "doorCount", defense.doorCount },
 			{ "workbenchesScanned", plot.workbenchesScanned }, { "workbenchesUnavailable", plot.workbenchesUnavailable },
 			{ "buildings", std::move(buildings) }
@@ -592,6 +598,7 @@ void AddHouseState(StateFrame& frame, const RobRunReader::Snapshot* snapshot)
 		{ "enabled", cfg.Enabled && cfg.HouseEsp },
 		{ "range", std::clamp(cfg.HouseMaxDistance, kMinHouseRange, kMaxHouseRange) },
 		{ "detailedLabels", cfg.ShowWorkbenchLabels }, { "contents", cfg.ShowWorkbenchContents },
+		{ "plantLevels", cfg.ShowGrowRoomPlantLevels },
 		{ "fontSize", std::clamp(cfg.FontSize, 1, 24) },
 		{ "globalRange", ConfigInstance.LootFilter.GlobalMaxDistance },
 		{ "nowMs", GetTickCount64() },

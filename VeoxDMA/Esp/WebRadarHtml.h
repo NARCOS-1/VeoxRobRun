@@ -945,6 +945,7 @@ inline const std::string& GetWebRadarHtml()
           </div>
           <label class="toggle-row"><span>Detailed Workbench Labels</span><input type="checkbox" id="chkWorkbenchLabels" checked><span class="pill"></span></label>
           <label class="toggle-row"><span>Workbench Contents</span><input type="checkbox" id="chkWorkbenchContents" checked><span class="pill"></span></label>
+          <label class="toggle-row"><span>Grow Room Plant Type and Level</span><input type="checkbox" id="chkPlantLevels"><span class="pill"></span></label>
           <div class="slider-row">
             <div class="slider-head"><label for="houseFontSize">House Font Size</label><span id="houseFontValue" class="slider-val">12 px</span></div>
             <input type="range" id="houseFontSize" min="1" max="24" step="1" value="12">
@@ -1021,6 +1022,7 @@ inline const std::string& GetWebRadarHtml()
   const chkHouses = document.getElementById("chkHouses");
   const chkWorkbenchLabels = document.getElementById("chkWorkbenchLabels");
   const chkWorkbenchContents = document.getElementById("chkWorkbenchContents");
+  const chkPlantLevels = document.getElementById("chkPlantLevels");
   const houseRange = document.getElementById("houseRange");
   const houseFont = document.getElementById("houseFontSize");
   const houseRangeValue = document.getElementById("houseRangeValue");
@@ -1501,6 +1503,7 @@ inline const std::string& GetWebRadarHtml()
       chkHouses.checked = defaults.enabled;
       chkWorkbenchLabels.checked = defaults.detailedLabels;
       chkWorkbenchContents.checked = defaults.contents;
+      chkPlantLevels.checked = !!defaults.plantLevels;
       houseRange.value = defaults.range;
       houseFont.value = defaults.fontSize;
       updateHouseControls();
@@ -1710,8 +1713,11 @@ inline const std::string& GetWebRadarHtml()
     if (duration) lines.push("Next output in " + duration);
     if (bench.processingCount > 0) lines.push(bench.processingCount + " in progress");
     if (bench.outputsLeft > 0) lines.push(bench.outputsLeft + " outputs remaining");
-    if (chkWorkbenchContents.checked) {
+    if (chkPlantLevels.checked && bench.plantsWithLevels?.length)
+      lines.push(...bench.plantsWithLevels);
+    else if (chkWorkbenchContents.checked)
       lines.push(...(bench.plants || []));
+    if (chkWorkbenchContents.checked) {
       if (bench.cargo?.length || !bench.contentsAvailable || !bench.processingCount)
         lines.push(...contentsLines(bench));
     }
@@ -1738,14 +1744,16 @@ inline const std::string& GetWebRadarHtml()
 
     const metres = Number.isFinite(distance) ? " [" + Math.floor(distance) + "m]" : "";
     const contents = chkWorkbenchContents.checked;
+    const plantLevels = chkPlantLevels.checked;
     const now = houseClock();
     const hasTimer = house.buildings.some(b => b.moneyTable?.readyAtMs || b.workbenches.some(w => w.readyAtMs));
     const timerSecond = house.lastSeen || hasTimer ? Math.floor(now / 1000) : 0;
     houseDetailsBody.style.fontSize = houseFont.value + "px";
     if (lastHouseDetails?.house === house && lastHouseDetails.metres === metres &&
-        lastHouseDetails.contents === contents && lastHouseDetails.timerSecond === timerSecond) return;
+        lastHouseDetails.contents === contents && lastHouseDetails.plantLevels === plantLevels &&
+        lastHouseDetails.timerSecond === timerSecond) return;
     const scrollTop = lastHouseDetails?.house.id === house.id ? houseDetailsBody.scrollTop : 0;
-    lastHouseDetails = {house, metres, contents, timerSecond};
+    lastHouseDetails = {house, metres, contents, plantLevels, timerSecond};
     const details = document.createDocumentFragment();
     function line(text, className) {
       const row = document.createElement("div");
@@ -1757,14 +1765,13 @@ inline const std::string& GetWebRadarHtml()
     if (house.lastSeen) line(houseAge(house, now), "house-warning");
     line("Defence", "house-section-title");
     line(house.raided ? "Raided" : "Not raided", house.raided ? "house-danger" : "");
-    line(house.defenseAvailable === false ? "Fuse state unavailable" : house.noFuses ? "No fuses" : "Fuses armed",
-      house.noFuses || house.defenseAvailable === false ? "house-warning" : "");
     if (house.raidLocked) line("Raid locked", "house-danger");
     line("Doors: " + house.doorsOpen + "/" + house.doorCount + " open");
     if (house.buildings.length) line("Buildings", "house-section-title");
     for (const building of house.buildings) {
       line(building.line, "house-detail-indent" +
-        (building.raided ? " house-danger" : building.noFuses ? " house-warning" : ""));
+        (building.raided ? " house-danger" : ""));
+      for (const status of building.garage || []) line(status, "house-detail-indent");
       const benches = building.moneyTable ? [building.moneyTable, ...building.workbenches] : building.workbenches;
       for (const bench of benches) {
         const lines = workbenchLines(bench, now);
@@ -1820,6 +1827,7 @@ inline const std::string& GetWebRadarHtml()
   });
   chkWorkbenchLabels.addEventListener("change", refreshWorkbenchDemand);
   chkWorkbenchContents.addEventListener("change", renderSelectedHouse);
+  chkPlantLevels.addEventListener("change", renderSelectedHouse);
 
   async function fetchBvhLines() {
     const now = Date.now();
@@ -2111,12 +2119,14 @@ inline const std::string& GetWebRadarHtml()
     const {width, height, radius} = workbenchUi.layout;
     const {x, y, benches} = pin.group;
     const contents = chkWorkbenchContents.checked;
+    const plantLevels = chkPlantLevels.checked;
     const font = Number(houseFont.value);
     const margin = 8;
     const prior = workbenchUi.rendered;
     const now = houseClock();
     const timerSecond = benches.some(bench => bench.readyAtMs) ? Math.floor(now / 1000) : 0;
     if (!prior || prior.key !== key || prior.source !== state.houses || prior.contents !== contents ||
+        prior.plantLevels !== plantLevels ||
         prior.font !== font || prior.width !== width || prior.height !== height || prior.timerSecond !== timerSecond) {
       const scrollTop = prior?.key === key ? workbenchCardBody.scrollTop : 0;
       workbenchCardTitle.textContent = workbenchGroupLabel(pin.group);
@@ -2141,7 +2151,7 @@ inline const std::string& GetWebRadarHtml()
       workbenchCardBody.replaceChildren(details);
       workbenchCard.hidden = false;
       workbenchCardBody.scrollTop = scrollTop;
-      workbenchUi.rendered = {key, source: state.houses, contents, font, width, height, timerSecond,
+      workbenchUi.rendered = {key, source: state.houses, contents, plantLevels, font, width, height, timerSecond,
         cardWidth: workbenchCard.offsetWidth, cardHeight: workbenchCard.offsetHeight};
     }
 

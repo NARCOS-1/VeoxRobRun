@@ -685,7 +685,6 @@ void DrawPlayers()
 		const ImU32 boxCol = isTeammate ? teamBoxCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.BoxColour), alphaMult);
 		const ImU32 nameCol = isTeammate ? teamCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.NameColour), alphaMult);
 		const ImU32 distCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.DistanceColour), alphaMult);
-		const ImU32 hpTxtCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.HealthTextColour), alphaMult);
 		const ImU32 weapCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.WeaponColour), alphaMult);
 		const ImU32 roleCol = isTeammate ? teamCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.RoleColour), alphaMult);
 		const ImU32 lookCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.LookingColour), alphaMult);
@@ -812,24 +811,6 @@ void DrawPlayers()
 			}
 			Esp::DrawCornerBox(dl, ImVec2(minX - 4.f, minY - 4.f),
 				ImVec2(maxX + 4.f, maxY + 4.f), currentBoxCol, 1.5f, 25.f, true);
-
-			if (pcfg.Health && ent.healthKnown && ent.maxHealth > 0.f)
-			{
-				const float pct = std::clamp(ent.health / ent.maxHealth, 0.f, 1.f);
-				const ImU32 barCol = IM_COL32(
-					(int)(255.f * (1.f - pct)), (int)(255.f * pct), 60, 230);
-				const float barX = minX - 9.f;
-				dl->AddRectFilled(ImVec2(barX, minY - 4.f),
-					ImVec2(barX + 3.f, maxY + 4.f), IM_COL32(0, 0, 0, 180));
-				dl->AddRectFilled(ImVec2(barX, maxY + 4.f - (maxY - minY + 8.f) * pct),
-					ImVec2(barX + 3.f, maxY + 4.f), barCol);
-
-				char hpNum[16];
-				std::snprintf(hpNum, sizeof(hpNum), "%.0f", ent.health);
-				ImVec2 numSz = font ? font->CalcTextSizeA(fontSize - 2.f, FLT_MAX, 0.f, hpNum) : ImGui::CalcTextSize(hpNum);
-				Esp::DrawOutlinedText(dl, ImVec2(barX - numSz.x - 2.f, maxY - numSz.y),
-					barCol, font, fontSize - 2.f, hpNum);
-			}
 		}
 
 		// --- snaplines ---
@@ -1005,8 +986,6 @@ void DrawPlayers()
 				ent.visible ? visCol : Esp::D2DColorToImU32(pcfg.HiddenColour) });
 		else if (pcfg.ShowVisibilityTags && visRequested)
 			stateSegs.push_back({ "[VIS ?]", stateCol });
-		if (pcfg.Health && ent.healthKnown)
-			stateSegs.push_back({ "[" + std::to_string((int)ent.health) + "hp]", hpTxtCol });
 		if (pcfg.ShowFiring && ent.isFiring)
 			stateSegs.push_back({ "[FIRE]", fireCol });
 		if (pcfg.ShowReloading && ent.isReloading)
@@ -1064,8 +1043,6 @@ void DrawPlayers()
 		} else if (ent.isSprinting && pcfg.ShowSprintingTag) {
 			stateSegs.push_back({ "[S]", stateCol });
 		}
-		if (pcfg.ShowCriticalHealthTag && ent.healthKnown && ent.criticalHealth > 0.f && ent.health <= ent.criticalHealth)
-			stateSegs.push_back({ "[!]", stateCol });
 		if (!stateSegs.empty())
 			botY = drawSegLine(stateSegs, botY);
 

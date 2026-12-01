@@ -34,6 +34,7 @@ static std::wstring PickConfigPath(bool save)
 #include "../Aim/AimController.h"
 #include "../Overlay/Overlay.h"
 #include "../Esp/Radar.h"
+#include "../Esp/HouseExport.h"
 #include "../Esp/PlayerEsp.h"
 #include "../Esp/WebRadar.h"
 #include "../Esp/IconSprites.h"
@@ -336,7 +337,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Hide Teammates", 1, 0 }, { "Team Handling", 1, 0 }, { "Teammate Box", 1, 0 },
 	{ "Teammate Bones", 1, 0 }, { "Teammate Color", 1, 0 }, { "Mark Players as Team", 1, 0 },
 	{ "Hidden Player ESP", 1, 0 }, { "Box ESP", 1, 0 },
-	{ "Health", 1, 0 }, { "Distance", 1, 0 }, { "Snaplines", 1, 0 }, { "Snapline Origin", 1, 0 },
+	{ "Distance", 1, 0 }, { "Snaplines", 1, 0 }, { "Snapline Origin", 1, 0 },
 	{ "Player Aim Lines", 1, 0 }, { "Aim Line Length", 1, 0 },
 	{ "Aim Lines: Criminals", 1, 0 }, { "Aim Lines: Police", 1, 0 }, { "Aim Lines: Civilians", 1, 0 },
 	{ "Off-Screen Indicators", 1, 0 }, { "Head Hitbox Dot", 1, 0 }, { "Dot Radius", 1, 0 },
@@ -365,13 +366,14 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "In Vehicle Tag", 1, 2 },
 	{ "Crouching Tag", 1, 2 },
 	{ "Sprinting Tag", 1, 2 },
-	{ "Critical Health Tag", 1, 2 },
 	{ "Firing", 1, 2 }, { "Reloading", 1, 2 }, { "Armor", 1, 2 }, { "Armor Value", 1, 2 },
 	{ "Stamina", 1, 2 }, { "State Tag Colour", 1, 2 }, { "Name", 1, 2 }, { "Color names by role", 1, 2 },
 	{ "Criminal", 1, 2 }, { "Police", 1, 2 }, { "Civilian", 1, 2 }, { "Hubber", 1, 2 },
 	{ "Pose Smoothing", 1, 2 }, { "Blend Alpha", 1, 2 }, { "Native Camera", 1, 2 },
 	// World -> World & Loot
 	{ "Enable World ESP", 2, 0 }, { "Vehicle ESP", 2, 0 }, { "House Info", 2, 0 }, { "House Range", 2, 0 },
+	{ "Auto-export Houses on Map Exit", 2, 0 }, { "Export Houses Now", 2, 0 },
+	{ "Open Exports Folder", 2, 0 },
 	{ "Grenade Prediction", 2, 0 },
 	{ "Grenade Markers", 2, 0 },
 	{ "Detailed Workbench Labels", 2, 0 },
@@ -2332,7 +2334,6 @@ void DrawVisualsEsp()
 		ToggleRow("Enable Player ESP", &ConfigInstance.Player.EspEnabled);
 		ToggleRow("Hidden Player ESP", &ConfigInstance.Player.HiddenPlayerEsp);
 		ColorToggleRow("Box ESP", &ConfigInstance.Player.BoxEsp, ConfigInstance.Player.BoxColour);
-		ColorToggleRow("Health", &ConfigInstance.Player.Health, ConfigInstance.Player.HealthTextColour);
 		ColorToggleRow("Distance", &ConfigInstance.Player.Distance, ConfigInstance.Player.DistanceColour);
 		ColorToggleRow("Snaplines", &ConfigInstance.Player.Snaplines, ConfigInstance.Player.SnaplineColour);
 		if (ConfigInstance.Player.Snaplines)
@@ -2584,7 +2585,6 @@ void DrawVisualsStates()
 		ToggleRow("In Vehicle Tag", &ConfigInstance.Player.ShowInVehicleTag);
 		ToggleRow("Crouching Tag", &ConfigInstance.Player.ShowCrouchingTag);
 		ToggleRow("Sprinting Tag", &ConfigInstance.Player.ShowSprintingTag);
-		ToggleRow("Critical Health Tag", &ConfigInstance.Player.ShowCriticalHealthTag);
 		ColorRow("State Tag Colour", ConfigInstance.Player.StateColour);
 		EndCard();
 	}
@@ -2648,8 +2648,35 @@ void DrawWorldAndLoot()
 		ToggleRow("Purple Key Doors", &ConfigInstance.World.PurpleKeyDoors);
 		SliderIntRow("Global Max Distance", &lf.GlobalMaxDistance, 0, 3000, " m", "Unlimited");
 		ToggleRow("House Info", &ConfigInstance.World.HouseEsp);
+		if (ToggleRow("Auto-export Houses on Map Exit", &ConfigInstance.World.HouseAutoExport))
+			HouseExport::SetAutoExport(ConfigInstance.World.HouseAutoExport);
+		const auto houseExport = HouseExport::GetStatus();
+		const bool exportButtonsFit = ImGui::GetContentRegionAvail().x >= 290.f + ImGui::GetStyle().ItemSpacing.x;
+		ImGui::BeginDisabled(houseExport.houseCount == 0);
+		if (InlineButton("Export Houses Now", 144.f))
+			HouseExport::ExportNow();
+		MaybeFlashRow(ImGui::GetWindowDrawList(), ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()),
+			"Export Houses Now");
+		ImGui::EndDisabled();
+		if (exportButtonsFit) ImGui::SameLine();
+		if (InlineButton("Open Exports Folder", 146.f) && !HouseExport::OpenExportFolder())
+			Overlay::Notify("Could not open the HouseExports folder", IM_COL32(255, 204, 68, 255), 4.f);
+		MaybeFlashRow(ImGui::GetWindowDrawList(), ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()),
+			"Open Exports Folder");
+		if (houseExport.houseCount)
+			Note("%s%s  |  %zu cached %s", houseExport.map.c_str(),
+				houseExport.previousMap ? " (previous map)" : "", houseExport.houseCount,
+				houseExport.houseCount == 1 ? "house" : "houses");
+		else
+			Note("No cached houses to export.");
+		if (houseExport.pending)
+			Note("Exporting houses...");
+		else if (!houseExport.result.empty())
+			Note("%s", houseExport.result.c_str());
 		ToggleRow("Detailed Workbench Labels", &ConfigInstance.World.ShowWorkbenchLabels);
 		ToggleRow("Workbench Contents", &ConfigInstance.World.ShowWorkbenchContents);
+		if (ToggleRow("Grow Room Plant Type and Level", &ConfigInstance.World.ShowGrowRoomPlantLevels))
+			HouseExport::SetGrowRoomPlantLevels(ConfigInstance.World.ShowGrowRoomPlantLevels);
 		ToggleRow("3D Shelf and Cabinet Contents", &ConfigInstance.World.ShowShelfContents3D);
 		if (ConfigInstance.World.HouseEsp)
 			SliderIntRow("House Range", &ConfigInstance.World.HouseMaxDistance, 50, 1000, " m");
@@ -4120,7 +4147,7 @@ void DrawSettingsOverlay()
 		SectionLabel("HUD & Performance");
 		ToggleRow("Show FPS", &ConfigInstance.Overlay.FPSEnabled);
 		ToggleRow("Status Panel", &ConfigInstance.Overlay.StatusPanel);
-		ImGui::SetItemTooltip("Shows the Player ESP, Skeleton, Health and Distance indicators. Drag the panel while this menu is open.");
+		ImGui::SetItemTooltip("Shows the Player ESP, Skeleton, and Distance indicators. Drag the panel while this menu is open.");
 		{
 			static const char* fontNames[kFontCount];
 			for (int i = 0; i < kFontCount; i++) fontNames[i] = g_fonts[i].name;

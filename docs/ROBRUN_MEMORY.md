@@ -1101,7 +1101,7 @@ are unavailable. Hardware Aim remains the device-driven option.
 | `VeoxDMA/SDK/Inventory.h/.cpp` | Packed slots, local inventory, grid, optional catalog |
 | `VeoxDMA/SDK/WorldEntities.h/.cpp` | Containers, loot, vehicles, cars, helicopters, grenades |
 | `VeoxDMA/SDK/SkeletonExtractor.cpp` | Native Transform hierarchy and rig anchors |
-| `VeoxDMA/Esp/PlayerEsp.cpp` | Skeleton, box, health bar, name/clan/distance |
+| `VeoxDMA/Esp/PlayerEsp.cpp` | Skeleton, box, name/clan/distance |
 | `VeoxDMA/Esp/WorldEsp.cpp` | World-entity labels and markers |
 | `VeoxDMA/Esp/EspDraw.cpp` | Outlined text, boxes, stacked labels/bars |
 | `VeoxDMA/Overlay/*` | D3D11 overlay, notifications, monitor selection |

@@ -46,7 +46,6 @@ struct EntityData {
     // hashed enums, not small indices.
     std::string roleName;
     bool isCivilianRole = false; // Legacy civilian matching for the trigger filter.
-    float criticalHealth = -1.f;
     std::wstring nickname;
     std::wstring clanTag;
     std::wstring weaponName;

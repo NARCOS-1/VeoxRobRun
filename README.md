@@ -66,7 +66,6 @@ VeoxDMA employs a decoupled, multi-worker threading pipeline designed to elimina
 - **Occlusion-Aware Color Cues**: Vis-checked bone segments dynamically switch between visible and occluded colors via real-time BVH raycasting.
 - **Dynamic Bounding Boxes**: Tight AABB corner boxes calculated from projected bone extents with fallback to character root bounds.
 - **Comprehensive Vitals & State Indicators**:
-  - Exact numerical health, max health, and scaled health bars.
   - Armor presence and numerical durability values.
   - Stamina meter percentages.
   - Active animation flags: firing, sprinting, crouching, reloading (with descriptive phase text), knocked down, knocked out, surrendered, and handcuffed.

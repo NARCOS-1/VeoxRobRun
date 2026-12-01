@@ -66,8 +66,10 @@ public:
 	bool Weed = true;
 	bool DefenseBlocks = true;
 	bool HouseEsp = true;
+	bool HouseAutoExport = false;
 	bool ShowWorkbenchLabels = true;
 	bool ShowWorkbenchContents = true;
+	bool ShowGrowRoomPlantLevels = false;
 	bool ShowShelfContents3D = false;
 	int HouseMaxDistance = 300;
 
@@ -145,6 +147,7 @@ public:
 		j[ConfigName][LIT("LegacyValuables")] = LegacyValuables;
 		j[ConfigName][LIT("ShowWorkbenchLabels")] = ShowWorkbenchLabels;
 		j[ConfigName][LIT("ShowWorkbenchContents")] = ShowWorkbenchContents;
+		j[ConfigName][LIT("ShowGrowRoomPlantLevels")] = ShowGrowRoomPlantLevels;
 		j[ConfigName][LIT("ShowShelfContents3D")] = ShowShelfContents3D;
 		j[ConfigName][LIT("Containers")] = Containers;
 		j[ConfigName][LIT("Loot")] = Loot;
@@ -192,6 +195,7 @@ public:
 		ToJsonBool(&j, LIT("Weed"), Weed);
 		ToJsonBool(&j, LIT("DefenseBlocks"), DefenseBlocks);
 		ToJsonBool(&j, LIT("HouseEsp"), HouseEsp);
+		j[ConfigName][LIT("HouseAutoExport")] = HouseAutoExport;
 		j[ConfigName][LIT("HouseMaxDistance")] = HouseMaxDistance;
 
 		ToJsonColour(&j, LIT("ContainerColour"), &ContainerColour);
@@ -234,12 +238,14 @@ public:
 	{
 		const json empty = json::object();
 		const auto& settings = j.contains(ConfigName) ? j[ConfigName] : empty;
+		HouseAutoExport = settings.value(LIT("HouseAutoExport"), false);
 		LegacyContainers = settings.value(LIT("LegacyContainers"), true);
 		LegacyLoot = settings.value(LIT("LegacyLoot"), true);
 		LegacyCargo = settings.value(LIT("LegacyCargo"), true);
 		LegacyValuables = settings.value(LIT("LegacyValuables"), true);
 		ShowWorkbenchLabels = settings.value(LIT("ShowWorkbenchLabels"), true);
 		ShowWorkbenchContents = settings.value(LIT("ShowWorkbenchContents"), true);
+		ShowGrowRoomPlantLevels = settings.value(LIT("ShowGrowRoomPlantLevels"), false);
 		ShowShelfContents3D = settings.value(LIT("ShowShelfContents3D"), false);
 		GoldKeyDoors = settings.value(LIT("GoldKeyDoors"), false);
 		PurpleKeyDoors = settings.value(LIT("PurpleKeyDoors"), false);

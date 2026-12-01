@@ -29,10 +29,8 @@ public:
 	bool ShowInVehicleTag = true;
 	bool ShowCrouchingTag = true;
 	bool ShowSprintingTag = true;
-	bool ShowCriticalHealthTag = true;
 
 	bool BoxEsp = true;
-	bool Health = true;
 	bool Distance = true;
 	int MaxDistance = 1000;
 	bool PrimaryWeapon = true;
@@ -198,7 +196,6 @@ public:
 	D2D1::ColorF HubberColour = Colour(150, 175, 225);
 	D2D1::ColorF NameColour = Colour(255, 255, 255);
 	D2D1::ColorF DistanceColour = Colour(200, 200, 200);
-	D2D1::ColorF HealthTextColour = Colour(100, 255, 100);
 	D2D1::ColorF WeaponColour = Colour(255, 200, 50);
 	D2D1::ColorF RoleColour = Colour(50, 200, 255);
 	D2D1::ColorF LookingColour = Colour(255, 50, 50);
@@ -290,9 +287,7 @@ public:
         j[ConfigName][LIT("ShowInVehicleTag")] = ShowInVehicleTag;
         j[ConfigName][LIT("ShowCrouchingTag")] = ShowCrouchingTag;
         j[ConfigName][LIT("ShowSprintingTag")] = ShowSprintingTag;
-        j[ConfigName][LIT("ShowCriticalHealthTag")] = ShowCriticalHealthTag;
         j[ConfigName][LIT("BoxEsp")] = BoxEsp;
-        j[ConfigName][LIT("Health")] = Health;
         j[ConfigName][LIT("Distance")] = Distance;
         j[ConfigName][LIT("MaxDistance")] = MaxDistance;
         j[ConfigName][LIT("FontSize")] = FontSize;
@@ -328,7 +323,6 @@ public:
         ToJsonColour(&j, LIT("HubberColour"), &HubberColour);
         ToJsonColour(&j, LIT("NameColour"), &NameColour);
         ToJsonColour(&j, LIT("DistanceColour"), &DistanceColour);
-        ToJsonColour(&j, LIT("HealthTextColour"), &HealthTextColour);
         ToJsonColour(&j, LIT("WeaponColour"), &WeaponColour);
         ToJsonColour(&j, LIT("RoleColour"), &RoleColour);
         ToJsonColour(&j, LIT("LookingColour"), &LookingColour);
@@ -418,7 +412,6 @@ public:
         ShowInVehicleTag = settings.value(LIT("ShowInVehicleTag"), true);
         ShowCrouchingTag = settings.value(LIT("ShowCrouchingTag"), true);
         ShowSprintingTag = settings.value(LIT("ShowSprintingTag"), true);
-        ShowCriticalHealthTag = settings.value(LIT("ShowCriticalHealthTag"), true);
         WeaponEsp = settings.value(LIT("WeaponEsp"), true);
         // Older profiles only showed the sprite while Weapon Name was enabled.
         WeaponSprite = settings.value(LIT("ShowWeaponSprite"),
@@ -426,7 +419,6 @@ public:
         if (!j.contains(ConfigName))
             return;
         BoxEsp = j[ConfigName].value(LIT("BoxEsp"), BoxEsp);
-        Health = j[ConfigName].value(LIT("Health"), Health);
         Distance = j[ConfigName].value(LIT("Distance"), Distance);
         PrimaryWeapon = j[ConfigName].value(LIT("PrimaryWeapon"), PrimaryWeapon);
         SecondaryWeapon = j[ConfigName].value(LIT("SecondaryWeapon"), SecondaryWeapon);
@@ -461,7 +453,6 @@ public:
         FromJsonColour(j, LIT("HubberColour"), &HubberColour);
         FromJsonColour(j, LIT("NameColour"), &NameColour);
         FromJsonColour(j, LIT("DistanceColour"), &DistanceColour);
-        FromJsonColour(j, LIT("HealthTextColour"), &HealthTextColour);
         FromJsonColour(j, LIT("WeaponColour"), &WeaponColour);
         FromJsonColour(j, LIT("RoleColour"), &RoleColour);
         FromJsonColour(j, LIT("LookingColour"), &LookingColour);

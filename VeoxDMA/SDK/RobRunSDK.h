@@ -2,7 +2,7 @@
 #include <cstdint>
 
 // ============================================================
-// ROB RUN - Steam 4262460 - Build 26549963
+// ROB RUN - Steam 4262460 - Build 27059819
 //
 // Canonical memory reference for the supported build. Every offset in this
 // header is tied to the PE fingerprint below. If the game updates, re-verify
@@ -15,11 +15,11 @@
 
 namespace rr {
 
-inline constexpr const char* kBuild = "26549963";
-inline constexpr std::uint32_t kPeTimestamp = 0x6B00114Du;
-inline constexpr std::uint32_t kPeSizeOfImage = 0x0904F000u;
+inline constexpr const char* kBuild = "27059819";
+inline constexpr std::uint32_t kPeTimestamp = 0x6B0EC449u;
+inline constexpr std::uint32_t kPeSizeOfImage = 0x09085000u;
 inline constexpr const char* kGameAssemblySha256 =
-    "ecd0a4275325fce38c9794576c541891cb8dfaa0b0ac3a38fdd2dc9711ecb81e";
+    "94c2170240de55f755a3cc6f233c7cd5e11277ef721186ed51b4437fba2f29871";
 inline constexpr std::uint32_t kUnityPlayerPeTimestamp = 0x6A28669Fu;
 inline constexpr std::uint32_t kUnityPlayerPeSizeOfImage = 0x02426000u;
 inline constexpr const wchar_t* kProcess = L"ROB RUN.exe";
@@ -30,25 +30,27 @@ inline constexpr const wchar_t* kUnityModule = L"UnityPlayer.dll";
 // Module-relative metadata slots (live verified)
 // ------------------------------------------------------------------
 namespace ClassTable {
-inline constexpr std::uintptr_t Slot = 0x8625440;
+inline constexpr std::uintptr_t Slot = 0x86D94D0;
+// Not consumed by the overlay. Retained from the previous build and not
+// re-verified; the resolver above is the only metadata slot in use.
 inline constexpr std::uintptr_t MetadataHeaderSlot = 0x8625550;
 }
 
 // Loaded class indices are capture-specific. They are useful as a fast path,
 // but every resolved pointer must still be validated by class identity.
 namespace ClassIndex {
-inline constexpr int BattleCharacterModel       = 4309;
-inline constexpr int CharacterTransformModel    = 3426;
-inline constexpr int BattleEntitiesModel        = 5510;
-inline constexpr int BattleEntitiesUpdater      = 5517;
-inline constexpr int BattleModel                = 5520;
-inline constexpr int BattleCameraModel          = 7868;
-inline constexpr int PlayerEntityModel          = 8692;
-inline constexpr int BattleCharacterEntityModel = 9036;
-inline constexpr int GameGame                   = 29335;
-inline constexpr int GameGameModel              = 29336;
-inline constexpr int CinemachineBrain           = 29521;
-inline constexpr int CinemachineCore            = 29618;
+inline constexpr int BattleCharacterModel       = 4321;
+inline constexpr int CharacterTransformModel    = 3438;
+inline constexpr int BattleEntitiesModel        = 5522;
+inline constexpr int BattleEntitiesUpdater      = 5529;
+inline constexpr int BattleModel                = 5532;
+inline constexpr int BattleCameraModel          = 7898;
+inline constexpr int PlayerEntityModel          = 8702;
+inline constexpr int BattleCharacterEntityModel = 9047;
+inline constexpr int GameGame                   = 29485;
+inline constexpr int GameGameModel              = 29486;
+inline constexpr int CinemachineBrain           = 29675;
+inline constexpr int CinemachineCore            = 29772;
 }
 
 // ------------------------------------------------------------------
@@ -134,7 +136,7 @@ inline constexpr std::int32_t entry_allocated_min = -1;
 // ------------------------------------------------------------------
 namespace Game {
 inline constexpr std::uintptr_t ActiveUpdaters = 0x20; // List<reference>
-inline constexpr std::uintptr_t GameModel      = 0xD8;
+inline constexpr std::uintptr_t GameModel      = 0xE0; // TpmEkProbeRunner inserted at 0xD0
 }
 
 namespace GameModel {
@@ -246,13 +248,14 @@ inline constexpr std::uintptr_t SlotDictLegacy = 0x10;
 namespace BattleCharacterSlotModel {
 inline constexpr std::uintptr_t _data       = 0x10;
 inline constexpr std::uintptr_t Description = 0x18;
+inline constexpr std::uintptr_t Nickname    = 0x20; // Il2CppString* directly
 }
 
 namespace BattleCharacterSlotData {
 inline constexpr std::uintptr_t EntityId = 0x20;
 inline constexpr std::uintptr_t PublicId = 0x28;
-inline constexpr std::uintptr_t Nickname = 0x30; // wrapper; string at +0x18
-inline constexpr std::uintptr_t ClanTag  = 0x38; // wrapper; string at +0x18
+inline constexpr std::uintptr_t ClanTag  = 0x30; // wrapper; string at +0x18
+inline constexpr std::uintptr_t EOSProductUserId = 0x38; // wrapper
 inline constexpr std::uintptr_t wrapper_value = 0x18;
 }
 
@@ -294,25 +297,25 @@ inline constexpr std::uintptr_t Animator                = 0x140;
 inline constexpr std::uintptr_t IsSprinting             = 0x148;
 inline constexpr std::uintptr_t Weapon                  = 0x150;
 inline constexpr std::uintptr_t WeaponReload            = 0x158;
-inline constexpr std::uintptr_t IsBackgroundReload      = 0x200;
-inline constexpr std::uintptr_t RobberInventoryCost     = 0x268;
-inline constexpr std::uintptr_t Knockout                = 0x298;
-inline constexpr std::uintptr_t ProlongedInteraction    = 0x340;
+inline constexpr std::uintptr_t IsBackgroundReload      = 0x208;
+inline constexpr std::uintptr_t RobberInventoryCost     = 0x270;
+inline constexpr std::uintptr_t Knockout                = 0x2A0;
+inline constexpr std::uintptr_t ProlongedInteraction    = 0x348;
 inline constexpr std::uintptr_t Crouch                  = 0x160;
 inline constexpr std::uintptr_t ItemInHands             = 0x170;
 inline constexpr std::uintptr_t CharacterSpeed          = 0x180;
 inline constexpr std::uintptr_t HasArmor                = 0x1B8;
-inline constexpr std::uintptr_t InVehicle               = 0x1C8;
-inline constexpr std::uintptr_t State                   = 0x1E0;
-inline constexpr std::uintptr_t PlayerRole              = 0x208;
-inline constexpr std::uintptr_t ChangeRoleTickIndex     = 0x218;
-inline constexpr std::uintptr_t Pbm                     = 0x258;
-inline constexpr std::uintptr_t BecomeRobberModel       = 0x260;
-inline constexpr std::uintptr_t CenterPosition          = 0x290;
-inline constexpr std::uintptr_t Revival                 = 0x2A0;
-inline constexpr std::uintptr_t Knockdown               = 0x2D0;
-inline constexpr std::uintptr_t KnockdownLeaveState     = 0x2D8;
-inline constexpr std::uintptr_t CapsuleColliderParams   = 0x318;
+inline constexpr std::uintptr_t InVehicle               = 0x1D0;
+inline constexpr std::uintptr_t State                   = 0x1E8;
+inline constexpr std::uintptr_t PlayerRole              = 0x210;
+inline constexpr std::uintptr_t ChangeRoleTickIndex     = 0x220;
+inline constexpr std::uintptr_t Pbm                     = 0x260; // PlayerBattleModel
+inline constexpr std::uintptr_t BecomeRobberModel       = 0x268;
+inline constexpr std::uintptr_t CenterPosition          = 0x298;
+inline constexpr std::uintptr_t Revival                 = 0x2A8;
+inline constexpr std::uintptr_t Knockdown               = 0x2D8;
+inline constexpr std::uintptr_t KnockdownLeaveState     = 0x2E0;
+inline constexpr std::uintptr_t CapsuleColliderParams   = 0x320;
 }
 
 namespace CharacterTransformModel {
@@ -401,15 +404,13 @@ inline constexpr std::uintptr_t IsHandcuffed     = 0x72;
 }
 
 namespace PlayerClient {
-inline constexpr std::uintptr_t BattleCameraModel = 0x258;
-inline constexpr std::uintptr_t AimAssist  = 0x2A0;
-inline constexpr std::uintptr_t AutoFire   = 0x2A8;
-inline constexpr std::uintptr_t Recoil     = 0x2B8;
-inline constexpr std::uintptr_t FakeSpread = 0x2C0;
 inline constexpr std::uintptr_t InventoryProgressItem   = 0x1A8;
 inline constexpr std::uintptr_t InventoryIntention      = 0x1B0;
+inline constexpr std::uintptr_t CameraModel             = 0x218; // PlayerCameraModel*
 inline constexpr std::uintptr_t AccelerationWeightSpeed = 0x258;
-inline constexpr std::uintptr_t AutoLootAfterBreak      = 0x2B0;
+inline constexpr std::uintptr_t AutoLootAfterBreak      = 0x2A0;
+inline constexpr std::uintptr_t Recoil                  = 0x2A8;
+inline constexpr std::uintptr_t FakeSpread              = 0x2B0;
 }
 
 namespace AimAssist {
@@ -1501,9 +1502,10 @@ inline constexpr std::uintptr_t MethodReturnType = 0xCA60;
 inline constexpr std::uintptr_t TypeCode        = 0x73E360;
 }
 
-// Legacy TypeInfo singletons. The verified root path is Game+0xD0 ->
-// GameModel+0x10 -> BattleModel; these remain as a fallback for sessions where
-// the Game object has not been located yet.
+// Legacy TypeInfo singletons. The verified root path is Game+0xE0 ->
+// GameModel+0x10 -> BattleModel; these remain as an unverified fallback for
+// sessions where the Game object has not been located yet. The AOB class-table
+// fallback does not depend on these RVAs.
 namespace TypeInfo {
 inline constexpr std::uintptr_t UnityCamera                = 0x80F3C10;
 inline constexpr std::uintptr_t BattleModel                = 0x81C59A0;

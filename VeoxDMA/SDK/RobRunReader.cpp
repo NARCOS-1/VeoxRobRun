@@ -2215,6 +2215,26 @@ static bool ReadSlotString(std::uintptr_t owner, std::uintptr_t field, std::wstr
     return false;
 }
 
+// The slot dictionary value is a BattleCharacterSlotModel in this build. Its
+// _data field is the BattleCharacterSlotData that carries EntityId/PublicId,
+// while the nickname moved onto the model itself. Older sessions stored the
+// data object directly, so keep resolving that layout when the class check
+// does not identify a slot model.
+static bool IsSlotModel(std::uintptr_t slotValue)
+{
+    return slotValue > 0x10000 &&
+        Il2Cpp::IsClass(slotValue, "BattleCharacterSlotModel");
+}
+
+static std::uintptr_t SlotDataOf(std::uintptr_t slotValue)
+{
+    if (slotValue <= 0x10000) return 0;
+    if (!IsSlotModel(slotValue)) return slotValue;
+    const std::uintptr_t data = ReadPtr(
+        slotValue + rr::BattleCharacterSlotModel::_data);
+    return (data > 0x10000 && data != slotValue) ? data : 0;
+}
+
 static void ReadSlotIdentity(std::uintptr_t slotValue, EntityData& entity)
 {
     if (slotValue <= 0x10000) return;
@@ -2227,14 +2247,20 @@ static void ReadSlotIdentity(std::uintptr_t slotValue, EntityData& entity)
         return;
     }
 
-    std::uintptr_t slotData = slotValue;
-    const std::uintptr_t dataCandidate = ReadPtr(slotValue + rr::BattleCharacterSlotModel::_data);
-    if (dataCandidate > 0x10000 && dataCandidate != slotValue) {
-        slotData = dataCandidate;
-    }
+    const bool slotIsModel = IsSlotModel(slotValue);
+    const std::uintptr_t slotData = SlotDataOf(slotValue);
+    if (!slotData) return;
 
-    ReadSlotString(slotData, rr::BattleCharacterSlotData::Nickname, entity.nickname);
-    ReadSlotString(slotData, rr::BattleCharacterSlotData::ClanTag, entity.clanTag);
+    if (slotIsModel) {
+        ReadSlotString(slotValue, rr::BattleCharacterSlotModel::Nickname, entity.nickname);
+        ReadSlotString(slotData, rr::BattleCharacterSlotData::ClanTag, entity.clanTag);
+    } else {
+        // Legacy direct-data layout: nickname +0x30, clan tag +0x38.
+        constexpr std::uintptr_t kLegacyNickname = 0x30;
+        constexpr std::uintptr_t kLegacyClanTag  = 0x38;
+        ReadSlotString(slotData, kLegacyNickname, entity.nickname);
+        ReadSlotString(slotData, kLegacyClanTag, entity.clanTag);
+    }
 
     const std::uintptr_t pubWrap = ReadPtr(slotData + rr::BattleCharacterSlotData::PublicId);
     if (pubWrap > 0x10000) {
@@ -4689,12 +4715,15 @@ static void UpdateInternal()
     if (localPublicId == 0 && localEntityId > 0) {
         const auto localSlot = slots.find(localEntityId);
         if (localSlot != slots.end()) {
-            const std::uintptr_t pubWrap = ReadPtr(
-                localSlot->second + rr::BattleCharacterSlotData::PublicId);
-            const std::int64_t value = (pubWrap > 0x10000)
-                ? RobRunMemory::ReadInt64(pubWrap + rr::BattleCharacterSlotData::wrapper_value)
-                : RobRunMemory::ReadInt64(localSlot->second + rr::BattleCharacterSlotData::PublicId);
-            if (value > 0) localPublicId = static_cast<std::uint64_t>(value);
+            const std::uintptr_t slotData = SlotDataOf(localSlot->second);
+            if (slotData > 0x10000) {
+                const std::uintptr_t pubWrap = ReadPtr(
+                    slotData + rr::BattleCharacterSlotData::PublicId);
+                const std::int64_t value = (pubWrap > 0x10000)
+                    ? RobRunMemory::ReadInt64(pubWrap + rr::BattleCharacterSlotData::wrapper_value)
+                    : RobRunMemory::ReadInt64(slotData + rr::BattleCharacterSlotData::PublicId);
+                if (value > 0) localPublicId = static_cast<std::uint64_t>(value);
+            }
         }
     }
     const std::uint64_t partyNow = GetTickCount64();

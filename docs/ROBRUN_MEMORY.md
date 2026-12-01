@@ -15,12 +15,13 @@ pointer, class identity, field offset and finite value before use.
 | Item | Value |
 | --- | --- |
 | Process | `ROB RUN.exe` |
+| Steam build | `27059819` |
 | Code module | `GameAssembly.dll` |
-| PE TimeDateStamp | `0x6AF2C76F` |
-| PE SizeOfImage | `0x08FC9000` |
-| GameAssembly SHA-256 | `ecd0a4275325fce38c9794576c541891cb8dfaa0b0ac3a38fdd2dc9711ecb81e` |
-| UnityPlayer PE TimeDateStamp | `0x6A28669F` |
-| UnityPlayer PE SizeOfImage | `0x02426000` |
+| PE TimeDateStamp | `0x6B0EC449` |
+| PE SizeOfImage | `0x09085000` |
+| GameAssembly SHA-256 | `94c2170240de55f755a3cc6f233c7cd5e11277ef721186ed51b4437fba2f29871` |
+| UnityPlayer PE TimeDateStamp | `0x6A28669F` (unchanged) |
+| UnityPlayer PE SizeOfImage | `0x02426000` (unchanged) |
 
 Offsets below are specific to this build. Native pointers, module bases and
 object addresses must be resolved per session.
@@ -133,14 +134,14 @@ Implementation: `RobRunMemory::ReadDictInt`, `ReadDictRef`, `ReadList`,
 | Address / field | Value |
 | --- | --- |
 | `Game.Game +0x20` | active updater `List<reference>` |
-| `Game.Game +0xD0` | `Game.GameModel*` |
+| `Game.Game +0xE0` | `Game.GameModel*` (0xD0-0xD8 are other fields in this build) |
 | `Game.GameModel +0x10` | `Game.Battle.BattleModel*` |
-| `BattleModel +0x510` | `WorldEntitiesModel*` (current offset set) |
+| `BattleModel +0x518` | `WorldEntitiesModel*` (current offset set) |
 | `BattleEntitiesModel +0x60` | `WorldEntitiesModel*` fallback |
 | `BattleModel +0x60` | `WorldEntitiesModel*` legacy fallback |
 | `BattleModel +0x90` | `Game.Battle.BattleEntitiesModel*` |
 | `BattleModel +0x248` | character slots model (dump path) |
-| `BattleModel +0x4C8` | character slots model legacy fallback |
+| `BattleModel +0x4D0` | character slots model legacy fallback |
 | `Character slots model +0x18` | slot dictionary, keyed by entity ID |
 | `Character slots model +0x10` | slot dictionary legacy fallback |
 | `BattleEntitiesModel +0x50` | entity dictionary, keyed by entity ID |
@@ -153,14 +154,15 @@ Implementation: `RobRunMemory::ReadDictInt`, `ReadDictRef`, `ReadList`,
 | `PlayerEntityModel +0x28` | `PublicId` (`int64`) |
 | `BattleCharacterEntityModel +0x18` | `Slots` array |
 | `BattleCharacterEntityModel +0x20` | client `BattleCharacterModel*` (dump path) |
+| `BattleCharacterEntityModel +0x28` | server `BattleCharacterModel*` |
 | `BattleCharacterEntityModel +0x30` | simulated `BattleCharacterModel*` fallback |
 | `BattleCharacterModel +0x38` | character ID (new offset set) |
 | `BattleCharacterModel +0x40` | character data (new offset set) |
 | `BattleCharacterModel +0x58` | `CharacterTransformModel*` |
 | `BattleCharacterModel +0x150` | weapon model (new offset set) |
-| `BattleCharacterModel +0x258` | PBM (new offset set) |
-| `BattleCharacterModel +0x290` | `CenterPosition` (`IPositionModel*`) |
-| `BattleCharacterModel +0x298` | knockout model (unverified; not in current list) |
+| `BattleCharacterModel +0x260` | PBM / `PlayerBattleModel` (new offset set) |
+| `BattleCharacterModel +0x298` | `CenterPosition` (`IPositionModel*`) |
+| `BattleCharacterModel +0x2A0` | knockout model |
 | `CharacterTransformModel +0x10` | position `V3` (`x`/`y`/`z`) |
 | `CharacterTransformModel +0x20` | yaw in radians (new offset set) |
 
@@ -189,25 +191,22 @@ the canonical offset map.
 | `CommonModel +0xE0` | `IsDead` primitive |
 | `CommonModel +0xF0` | `VehicleEntityId` primitive |
 | `HealthModel +0x24` | critical-health `int32` |
-| `BattleCharacterModel +0x290` | `CenterPosition` (`IPositionModel*`) |
-| `BattleCharacterModel +0x298` | knockout model (unverified; not in current list) |
+| `BattleCharacterModel +0x298` | `CenterPosition` (`IPositionModel*`) |
+| `BattleCharacterModel +0x2A0` | knockout model |
 | `KnockoutModel +0x18` | phase / phase description |
 | `KnockoutDescription +0x10` | description ID |
 | `PlayerEntityModel +0x18` | client |
 | `PlayerEntityModel +0x20` | server |
-| `PlayerClient +0x2A0` | aim-assist model |
-| `PlayerClient +0x2A8` | auto-fire model |
-| `PlayerClient +0x2B8` | recoil model |
-| `PlayerClient +0x2C0` | fake-spread model |
-| `AimAssist +0x10` | is active |
-| `AimAssist +0x12` | has target |
-| `AimAssist +0x28` | correction |
+| `PlayerClient +0x218` | `PlayerCameraModel*` |
+| `PlayerClient +0x2A0` | auto-loot-after-break model |
+| `PlayerClient +0x2A8` | recoil model |
+| `PlayerClient +0x2B0` | fake-spread model |
 | `RecoilModel +0x10` | offset vector |
 | `FakeSpreadModel +0x10` | spread |
 | `FakeSpreadModel +0x14` | air |
 | `FakeSpreadModel +0x18` | move |
 | `BattlePlayerCapacity` | `320` |
-| `TypeInfo.BlindedEffect` | RVA `0x81DC358` |
+| `TypeInfo.BlindedEffect` | RVA not re-verified for this build |
 
 Other aliases from the new set: `PrimitiveData.ModelData = 0x10`,
 `InventoryItemDescription.EnumItemIndex = 0x18`,
@@ -249,29 +248,34 @@ Implementation: `RobRunReader::FindUpdater`,
 **Live verified (current offset set)**
 
 ```text
-slotValue = dictionary entry value (BattleCharacterSlotData*)
-nicknameString = Q(slotValue + 0x30)   // Il2CppString* directly
-clanString     = Q(slotValue + 0x38)   // Il2CppString* directly
+slotValue  = dictionary entry value (BattleCharacterSlotModel*)
+slotData   = Q(slotValue + 0x10)        // BattleCharacterSlotData*
+nickname   = Q(slotValue + 0x20)        // Il2CppString* directly
+clanString = Q(Q(slotData + 0x30) + 0x18) // primitive wrapper -> string
+publicId   = Q(Q(slotData + 0x28) + 0x18) // int64
 ```
 
-The current slot value is the data object itself; there is no `+0x10`
-indirection and the strings are not wrapped.
+The dictionary value is the slot model. Its nickname is a direct string; the
+clan tag and public id are wrappers on the data object. `slotData + 0x38` is
+`EOSProductUserId`, not the clan tag.
 
-Older sessions exposed `BattleCharacterSlotModel` as the dictionary value:
+Older sessions exposed `BattleCharacterSlotData` as the dictionary value:
 
 ```text
-slotData = Q(slotValue + 0x10)
+slotData        = dictionary entry value (BattleCharacterSlotData*)
 nicknameWrapper = Q(slotData + 0x30)
-nicknameString = Q(nicknameWrapper + 0x18)
-clanWrapper = Q(slotData + 0x38)
-clanString = Q(clanWrapper + 0x18)
+nicknameString  = Q(nicknameWrapper + 0x18)
+clanWrapper     = Q(slotData + 0x38)
+clanString      = Q(clanWrapper + 0x18)
 ```
 
-The reader tries the direct form first, then the wrapper form, then the legacy
-`+0x10` indirection. Each candidate is validated as an `Il2CppString` before it
-is accepted.
+The reader identifies a slot model by class name. A model reads its direct
+nickname at `+0x20`; a direct data object uses the legacy `+0x30` / `+0x38`
+wrappers. Each candidate is validated as an `Il2CppString` before it is
+accepted.
 
 Implementation: `RobRunReader::ReadSlotString`,
+`RobRunReader::IsSlotModel`, `RobRunReader::SlotDataOf`,
 `RobRunReader::ReadSlotIdentity`.
 
 ---
@@ -712,7 +716,7 @@ Implementation: `RobRunInventory::Read`.
 | `ItemInHandsModel +0x10` | `Current IInventoryItemModel*` |
 | `EquipItemModel +0x10` | `_data` wrapper holding an item-definition reference |
 | `InventorySlotItemModel +0x10` | `_data` wrapper holding a packed InventorySlot |
-| `BattleCharacterModel +0x208` | `PlayerRoleDescription` primitive wrapper |
+| `BattleCharacterModel +0x210` | `PlayerRoleDescription` primitive wrapper |
 | `BattleCharacterPrivateModel +0x1B0` | `HealthModel*` |
 | `HealthModel +0x10` | `_health` wrapper |
 | `HealthModel +0x18` | `_isDead` wrapper |
@@ -732,7 +736,7 @@ Implementation: `RobRunReader::ReadHealth`, `ReadRoleAndVehicle`.
 
 | Address / field | Value |
 | --- | --- |
-| `BattleModel +0x510` | `WorldEntitiesModel*` (current offset set) |
+| `BattleModel +0x518` | `WorldEntitiesModel*` (current offset set) |
 | `BattleEntitiesModel +0x60` | `WorldEntitiesModel*` fallback |
 | `BattleModel +0x60` | `WorldEntitiesModel*` legacy fallback |
 | `WorldEntitiesModel +0x18` | battleCharacters dictionary |
@@ -813,7 +817,7 @@ New dump collections used by the ESP:
 
 `TransformModel` scalar position wrappers: `+0x10/+0x18/+0x20`, x/y/z.
 
-`BattleCharacterModel +0x1C8` -> `InVehicleModel*`;
+`BattleCharacterModel +0x1D0` -> `InVehicleModel*`;
 `InVehicleModel +0x10` entityId wrapper, `+0x18` seatSlot wrapper, `+0x20`
 vehicleType wrapper. `VehicleSeatData +0x20` Occupied wrapper, `+0x28` EntityId
 wrapper. Seat zero has not been established as the driver seat.
@@ -914,8 +918,8 @@ Implementation: `Il2Cpp::VerifyFingerprint`, `VerifyAccessors`,
 ## Module-relative metadata slots
 
 ```text
-class_table_slot     = GameAssembly.dll + 0x8625440
-metadata_header_slot = GameAssembly.dll + 0x8625550
+class_table_slot     = GameAssembly.dll + 0x86D94D0
+metadata_header_slot = not re-verified (unused by the overlay)
 
 class = Q(Q(GameAssemblyBase + class_table_slot) + classIndex*8)
 ```
@@ -929,7 +933,7 @@ dereferences to a table of printable `Il2CppClass` pointers, the resolver scans
 ```
 
 This signature is unique in the supported build and resolves to
-`0x8625440`. The scan is chunked (1 MiB), cached for the session, and only runs
+`0x86D94D0`. The scan is chunked (1 MiB), cached for the session, and only runs
 when the header slot fails validation. `RobRunReader` then falls back to
 `FindClassByName("BattleModel")` / `FindClassByName("BattleEntitiesUpdater")`
 plus the class static field, so a shifted TypeInfo RVA no longer blocks
@@ -943,18 +947,18 @@ attach. That fallback is rate-limited to one attempt every three seconds.
 
 | Class | Index (decimal) |
 | --- | --- |
-| `Models.Models.BattleCharacter.BattleCharacterModel` | 4309 |
-| `Models.Models.TransformModel.CharacterTransformModel` | 3426 |
-| `Game.Battle.BattleEntitiesModel` | 5510 |
-| `Game.Battle.BattleEntitiesUpdater` | 5517 |
-| `Game.Battle.BattleModel` | 5520 |
-| `Game.Battle.Entities.Player.Camera.BattleCameraModel` | 7868 |
-| `Game.Battle.EntityModel.Player.PlayerEntityModel` | 8692 |
-| `Game.Battle.EntityModel.BattleCharacter.BattleCharacterEntityModel` | 9036 |
-| `Game.Game` | 29335 |
-| `Game.GameModel` | 29336 |
-| `Cinemachine.CinemachineBrain` | 29521 |
-| `Cinemachine.CinemachineCore` | 29618 |
+| `Models.Models.BattleCharacter.BattleCharacterModel` | 4321 |
+| `Models.Models.TransformModel.CharacterTransformModel` | 3438 |
+| `Game.Battle.BattleEntitiesModel` | 5522 |
+| `Game.Battle.BattleEntitiesUpdater` | 5529 |
+| `Game.Battle.BattleModel` | 5532 |
+| `Game.Battle.Entities.Player.Camera.BattleCameraModel` | 7898 |
+| `Game.Battle.EntityModel.Player.PlayerEntityModel` | 8702 |
+| `Game.Battle.EntityModel.BattleCharacter.BattleCharacterEntityModel` | 9047 |
+| `Game.Game` | 29485 |
+| `Game.GameModel` | 29486 |
+| `Cinemachine.CinemachineBrain` | 29675 |
+| `Cinemachine.CinemachineCore` | 29772 |
 
 ---
 

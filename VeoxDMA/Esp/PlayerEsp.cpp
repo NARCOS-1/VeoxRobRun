@@ -927,8 +927,9 @@ void DrawPlayers()
 
 		// Top: name + clan tag
 		topSegs.clear();
-		if (pcfg.ShowPlayerName && !ent.nicknameUtf8.empty())
-			topSegs.push_back({ ent.nicknameUtf8, roleBasedCol });
+		const auto& displayName = ent.nicknameUtf8.empty() ? ent.actorNicknameUtf8 : ent.nicknameUtf8;
+		if (pcfg.ShowPlayerName && !displayName.empty())
+			topSegs.push_back({ displayName, roleBasedCol });
 		if (pcfg.ShowClanTag && !ent.clanTagUtf8.empty()) {
 			const char* prefix = topSegs.empty() ? "<" : " <";
 			topSegs.push_back({ prefix + ent.clanTagUtf8 + ">", roleBasedCol });

@@ -374,6 +374,11 @@ inline constexpr std::uintptr_t CriticalHealth = 0x24; // int32
 // ------------------------------------------------------------------
 namespace BattleData {
 inline constexpr std::uintptr_t Common = 0x20; // BattleCharacterModel+0x40 -> +0x20
+inline constexpr std::uintptr_t Public = 0x30; // BattleCharacterPublicData*
+}
+
+namespace BattleCharacterPublicData {
+inline constexpr std::uintptr_t Nickname = 0x50; // NicknameData*
 }
 
 namespace CommonModel {

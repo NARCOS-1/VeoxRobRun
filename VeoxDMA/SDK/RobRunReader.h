@@ -53,6 +53,7 @@ struct EntityData {
     // UTF-8 copies for the ESP/radar, built once per reader pass. Converting
     // per entity per rendered frame allocated several strings at 144 Hz.
     std::string nicknameUtf8;
+    std::string actorNicknameUtf8; // Display fallback for the Player ESP name label.
     std::string clanTagUtf8;
     std::string weaponNameUtf8;
     int weaponIndex = -1;

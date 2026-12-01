@@ -89,7 +89,6 @@ struct SlotIdentity {
     std::uint64_t publicId = 0;
 };
 static std::unordered_map<std::int32_t, SlotIdentity> cachedSlots;
-static std::unordered_set<std::int32_t> conflictingSlotIds;
 static std::unordered_map<std::uint64_t, std::string> g_publicIdToNick;
 static std::uint64_t slotRefreshStamp = 0;
 // Worker-owned view cache. Threading contract: only the read worker writes
@@ -375,7 +374,6 @@ struct DetailCacheEntry {
     int role = 0;
     std::string roleName;
     bool isCivilianRole = false;
-    std::string actorNicknameUtf8;
     std::wstring weaponName;
     std::string weaponNameUtf8;
     int weaponIndex = -1;
@@ -550,7 +548,6 @@ static void ClearEntityCaches()
     g_cachedEntityEntries.clear();
     g_entityDictStamp.Reset();
     cachedSlots.clear();
-    conflictingSlotIds.clear();
     g_publicIdToNick.clear();
     slotRefreshStamp = 0;
     rigCache.clear();
@@ -2301,7 +2298,6 @@ static std::uintptr_t FindClientSlotDictionary(std::uintptr_t model)
 static void RefreshSlotRoster(std::uintptr_t actorSlots)
 {
     std::unordered_map<std::int32_t, SlotIdentity> fresh;
-    std::unordered_set<std::int32_t> conflicts;
     std::unordered_map<std::uint64_t, std::int32_t> publicIdOwners;
     auto add = [&](std::int32_t id, std::uintptr_t value) {
         SlotIdentity identity;
@@ -2311,18 +2307,12 @@ static void RefreshSlotRoster(std::uintptr_t actorSlots)
             if (!inserted && owner->second != id) {
                 // An account cannot identify two live slots. Withhold both
                 // labels until the roster resolves the conflicting entries.
-                if (owner->second >= 0) {
-                    conflicts.insert(owner->second);
-                    fresh.erase(owner->second);
-                }
-                conflicts.insert(id);
-                fresh.erase(id);
+                fresh.erase(owner->second);
                 owner->second = -1;
                 return;
             }
         }
-        if (!conflicts.contains(id))
-            fresh.try_emplace(id, std::move(identity));
+        fresh.try_emplace(id, std::move(identity));
     };
 
     auto dictionary = FindClientSlotDictionary(ReadPtrFresh(
@@ -2367,7 +2357,6 @@ static void RefreshSlotRoster(std::uintptr_t actorSlots)
     // Also replace the account lookup used by vehicle labels. A confirmed
     // empty roster or a failed read cannot keep old identities alive.
     cachedSlots.swap(fresh);
-    conflictingSlotIds.swap(conflicts);
     g_publicIdToNick.clear();
     for (const auto& [id, identity] : cachedSlots) {
         if (identity.publicId != 0 && !identity.nicknameUtf8.empty())
@@ -5256,10 +5245,7 @@ static void UpdateInternal()
             std::size_t workIdx;
             int entityId;
             std::uintptr_t characterModel;
-            bool needsActorNickname;
             // phase 1: from characterModel
-            std::int32_t actorId{};
-            DWORD actorIdBytes{};
             std::uintptr_t privateModel{};
             std::uintptr_t data{};
             std::uintptr_t isDeadWrapper{};
@@ -5294,8 +5280,6 @@ static void UpdateInternal()
             std::uintptr_t staminaW{};
             std::uintptr_t armorW{};
             std::uintptr_t pubHasArmorW{};
-            std::uintptr_t nicknameWrapper{};
-            DWORD nicknameWrapperBytes{};
             std::uintptr_t commonRole{};
             std::uintptr_t roleDesc{};
             std::uintptr_t firingW{};
@@ -5350,9 +5334,6 @@ static void UpdateInternal()
             s.workIdx = static_cast<std::size_t>(&w - work.data());
             s.entityId = w.entityId;
             s.characterModel = w.characterModel;
-            const auto slot = cachedSlots.find(w.entityId);
-            s.needsActorNickname = !conflictingSlotIds.contains(w.entityId) &&
-                (slot == cachedSlots.end() || slot->second.nicknameUtf8.empty());
             seIdx[w.entityId] = seCount;
             ++seCount;
             if (seCount >= 8) break;
@@ -5378,9 +5359,6 @@ static void UpdateInternal()
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::Knockout, &s.knockout, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::Knockdown, &s.knockdown, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::KnockdownLeaveState, &s.kdLeaveModel, 8);
-                    if (s.needsActorNickname && IsClass(cm, "BattleCharacterModel"))
-                        TargetProcess.PrepareScatterRead(sc, cm + rr::BattleCharacterModel::Id,
-                            sizeof(s.actorId), &s.actorId, &s.actorIdBytes);
                 }
                 if (!TargetProcess.ExecuteScatterReadCached(sc))
                     DLOG("ScatterFail: detail phase 1 (seCount=%d)", seCount);
@@ -5396,7 +5374,7 @@ static void UpdateInternal()
                     }
                     if (s.data > 0x10000) {
                         TargetProcess.AddScatterReadRequest(sc, s.data + rr::BattleData::Common, &s.common, 8);
-                        TargetProcess.AddScatterReadRequest(sc, s.data + rr::BattleData::Public, &s.publicData, 8);
+                        TargetProcess.AddScatterReadRequest(sc, s.data + 0x30, &s.publicData, 8);
                     }
                     if (s.inVehicle > 0x10000)
                         TargetProcess.AddScatterReadRequest(sc, s.inVehicle + rr::InVehicleModel::EntityId, &s.vehicleWrapper, 8);
@@ -5431,10 +5409,6 @@ static void UpdateInternal()
                         TargetProcess.AddScatterReadRequest(sc, s.initArmorModel + rr::InitArmorModel::Amount, &s.armorW, 8);
                     if (s.publicData > 0x10000)
                         TargetProcess.AddScatterReadRequest(sc, s.publicData + 0x38, &s.pubHasArmorW, 8);
-                    if (s.actorIdBytes == sizeof(s.actorId) && s.actorId >= 0 && s.actorId == s.entityId &&
-                        IsClass(s.publicData, "BattleCharacterPublicData"))
-                        TargetProcess.PrepareScatterRead(sc, s.publicData + rr::BattleCharacterPublicData::Nickname,
-                            sizeof(s.nicknameWrapper), &s.nicknameWrapper, &s.nicknameWrapperBytes);
                     if (s.common > 0x10000) {
                         TargetProcess.AddScatterReadRequest(sc, s.common + rr::CommonModel::Role, &s.commonRole, 8);
                         TargetProcess.AddScatterReadRequest(sc, s.common + rr::CommonModel::IsFiring, &s.firingW, 8);
@@ -5508,13 +5482,6 @@ static void UpdateInternal()
             for (int i = 0; i < seCount; ++i) {
                 auto& s = se[i];
                 auto& det = detailCache[s.entityId];
-
-                det.actorNicknameUtf8.clear();
-                if (s.nicknameWrapperBytes == sizeof(s.nicknameWrapper) && IsClass(s.nicknameWrapper, "NicknameData")) {
-                    std::wstring nickname;
-                    ReadSlotString(s.nicknameWrapper, nickname);
-                    det.actorNicknameUtf8 = RobRunMemory::WideToUtf8(nickname);
-                }
 
                 // isDead (top-level wrapper)
                 if (s.isDeadWrapper > 0x10000) det.isDead = s.deadVal != 0;
@@ -5744,9 +5711,6 @@ static void UpdateInternal()
                 entity.nicknameUtf8 = slot->second.nicknameUtf8;
                 entity.clanTagUtf8 = slot->second.clanTagUtf8;
             }
-            if (entity.nicknameUtf8.empty() && !conflictingSlotIds.contains(entity.entityId) &&
-                detail.entityModel == w.entityModel && detail.characterModel == w.characterModel)
-                entity.actorNicknameUtf8 = detail.actorNicknameUtf8;
             entity.isPartyMember = (entity.entityId != localEntityId) &&
                 IsPartyMember(entity.entityId, entity.publicId);
             entity.weaponName = detail.weaponName;

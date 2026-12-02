@@ -668,10 +668,10 @@ static const RobRunWorld::PlotInfo* DrawHouseMapPins(const RobRunReader::Snapsho
 				hoveredDistance = static_cast<int>(distance);
 			}
 		}
-		if (!plot.lastSeen && ConfigInstance.World.ShowWorkbenchLabels && plot.mainBuilding.moneyTable) {
+		if (ConfigInstance.World.ShowWorkbenchLabels && plot.mainBuilding.moneyTable) {
 			const auto& table = *plot.mainBuilding.moneyTable;
 			ImVec2 tablePoint;
-			if (table.hasPosition && Distance(table.position, snapshot->localPosition) <= range &&
+			if (!table.timerLastSeen && table.hasPosition && Distance(table.position, snapshot->localPosition) <= range &&
 				project(table.position, tablePoint)) {
 				const auto status = HouseInfo::MoneyStatus(table, now);
 				draw->AddCircleFilled(tablePoint, 3.5f, IM_COL32(255, 213, 100, 245));

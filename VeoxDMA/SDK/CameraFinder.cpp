@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CameraFinder.h"
 #include "Memory.h"
+#include "RobRunSDK.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -105,7 +106,7 @@ uintptr_t GetTaggedNodes(uintptr_t s_Instance, int n5) {
 
 namespace {
 
-constexpr uintptr_t kGomSlot = 0x2230768;
+constexpr uintptr_t kGomSlot = rr::UnityPlayerRva::GameObjectManager;
 constexpr uintptr_t kTagRange = 0x21150C4;
 constexpr uintptr_t kTagBase = 0x21150C0;
 

@@ -218,6 +218,7 @@ struct MoneyTableInfo {
     std::vector<std::string> counters;
     std::uint64_t readyAtMs = 0;
     std::uint64_t timerObservedAtMs = 0;
+    bool timerLastSeen = false;
 };
 
 enum class GarageSlotState { Unavailable, Empty, Parked, Spawned };

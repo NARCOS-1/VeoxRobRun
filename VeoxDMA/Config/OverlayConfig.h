@@ -1,6 +1,7 @@
 #pragma once
 #include "../Input/Hotkey.h"
 #include "pch.h"
+#include <cmath>
 
 // Last on-screen position (and size, when the window is resizable) of one of
 // the floating windows. Coordinates are in overlay/monitor space, which is the
@@ -36,6 +37,87 @@ struct WindowPlacement
 	}
 };
 
+struct CrosshairConfig
+{
+	enum Style { Cross, TShape, Dot, Circle };
+
+	static constexpr int MinSize = 2;
+	static constexpr int MaxSize = 30;
+	static constexpr int MinThickness = 1;
+	static constexpr int MaxThickness = 8;
+	static constexpr int MaxGap = 20;
+	static constexpr int MinDotSize = 2;
+	static constexpr int MaxDotSize = 12;
+
+	bool Enabled = false;
+	int Shape = Cross;
+	int Size = 8;
+	int Thickness = 2;
+	int Gap = 4;
+	bool CenterDot = false;
+	int CenterDotSize = 3;
+	bool Outline = true;
+	D2D1::ColorF Colour{ 1.f, 1.f, 1.f, 1.f };
+
+	json ToJson() const
+	{
+		return {
+			{ LIT("Enabled"), Enabled },
+			{ LIT("Shape"), Shape },
+			{ LIT("Size"), Size },
+			{ LIT("Thickness"), Thickness },
+			{ LIT("Gap"), Gap },
+			{ LIT("CenterDot"), CenterDot },
+			{ LIT("CenterDotSize"), CenterDotSize },
+			{ LIT("Outline"), Outline },
+			{ LIT("Colour"), {
+				{ LIT("r"), Colour.r }, { LIT("g"), Colour.g },
+				{ LIT("b"), Colour.b }, { LIT("a"), Colour.a }
+			} }
+		};
+	}
+
+	void FromJson(const json& settings)
+	{
+		*this = {};
+		if (!settings.is_object())
+			return;
+
+		auto readBool = [](const json& object, const char* key, bool fallback) {
+			const auto item = object.find(key);
+			return item != object.end() && item->is_boolean() ? item->get<bool>() : fallback;
+		};
+		auto readNumber = [](const json& object, const char* key, double fallback, double minimum, double maximum) {
+			const auto item = object.find(key);
+			if (item == object.end() || !item->is_number())
+				return fallback;
+			const double value = item->get<double>();
+			return std::isfinite(value) ? std::clamp(value, minimum, maximum) : fallback;
+		};
+
+		Enabled = readBool(settings, LIT("Enabled"), Enabled);
+		const auto shape = settings.find(LIT("Shape"));
+		if (shape != settings.end() && shape->is_number_integer()) {
+			const auto value = shape->get<std::uint64_t>();
+			if (value <= Circle)
+				Shape = static_cast<int>(value);
+		}
+		Size = static_cast<int>(readNumber(settings, LIT("Size"), Size, MinSize, MaxSize));
+		Thickness = static_cast<int>(readNumber(settings, LIT("Thickness"), Thickness, MinThickness, MaxThickness));
+		Gap = static_cast<int>(readNumber(settings, LIT("Gap"), Gap, 0, MaxGap));
+		CenterDot = readBool(settings, LIT("CenterDot"), CenterDot);
+		CenterDotSize = static_cast<int>(readNumber(settings, LIT("CenterDotSize"), CenterDotSize, MinDotSize, MaxDotSize));
+		Outline = readBool(settings, LIT("Outline"), Outline);
+		const auto colour = settings.find(LIT("Colour"));
+		if (colour != settings.end() && colour->is_object()) {
+			Colour.r = static_cast<float>(readNumber(*colour, LIT("r"), Colour.r, 0, 1));
+			Colour.g = static_cast<float>(readNumber(*colour, LIT("g"), Colour.g, 0, 1));
+			Colour.b = static_cast<float>(readNumber(*colour, LIT("b"), Colour.b, 0, 1));
+			Colour.a = static_cast<float>(readNumber(*colour, LIT("a"), Colour.a, 0, 1));
+		}
+	}
+};
+
 // Window/render settings for the external overlay. Mirrors PureDMADBD's
 // OverlayConfig so the same monitor/transparency/frame-cap behaviour ports
 // across without dragging the DBD-specific fields along.
@@ -52,6 +134,7 @@ public:
 	int MonitorIndex = 0;            // display the overlay is pinned to
 	bool FPSEnabled = false;         // small FPS readout in the top-left
 	bool StatusPanel = true;         // feature status dots in the top-left
+	CrosshairConfig Crosshair;
 	int FrameCap = 240;              // default 240 fps, 0 = uncapped
 	std::string FontName = "Maven Pro";
 	bool Transparent = true;         // per-pixel alpha over the game
@@ -122,6 +205,7 @@ public:
 		j[ConfigName][LIT("MonitorIndex")] = MonitorIndex;
 		j[ConfigName][LIT("FPSEnabled")] = FPSEnabled;
 		j[ConfigName][LIT("StatusPanel")] = StatusPanel;
+		j[ConfigName][LIT("Crosshair")] = Crosshair.ToJson();
 		j[ConfigName][LIT("FrameCap")] = FrameCap;
 		j[ConfigName][LIT("Transparent")] = Transparent;
 		j[ConfigName][LIT("HighContrastMenu")] = HighContrastMenu;
@@ -171,6 +255,8 @@ public:
 		const auto settings = j.find(ConfigName);
 		const json defaults = json::object();
 		const auto& s = settings == j.end() ? defaults : *settings;
+		const auto crosshair = s.find(LIT("Crosshair"));
+		Crosshair.FromJson(crosshair == s.end() ? defaults : *crosshair);
 		BattleModeKeepWorldEsp = s.value(LIT("BattleModeKeepWorldEsp"), false);
 		BattleModeKeepHouseInfo = s.value(LIT("BattleModeKeepHouseInfo"), false);
 		BattleModeKeepMinimap = s.value(LIT("BattleModeKeepMinimap"), false);

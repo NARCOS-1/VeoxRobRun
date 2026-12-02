@@ -4,6 +4,10 @@
 #include <functional>
 #include <string>
 
+struct CrosshairConfig;
+struct ImDrawList;
+struct ImVec2;
+
 // External overlay host. Owns the popup window, the D3D11 device and the frame
 // loop. Game-specific work (DMA reads, ESP, menu) is injected through the
 // callbacks so this file stays reusable across projects.
@@ -20,6 +24,8 @@ struct Callbacks {
 // Creates the overlay window and runs the frame loop until the window closes.
 int Run(HINSTANCE instance, const wchar_t* title, const wchar_t* windowClass,
 	const Callbacks& callbacks);
+
+void DrawCrosshair(ImDrawList& drawList, const ImVec2& center, const CrosshairConfig& config);
 
 // ---- live state -----------------------------------------------------------
 bool MenuOpen();

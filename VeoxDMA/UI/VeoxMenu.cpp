@@ -291,6 +291,7 @@ char g_search[96] = "";
 bool g_searchDropdownOpen = false;
 std::string g_flashLabel;
 float g_flashTimer = 0.f;
+bool g_scrollToCustomCrosshair = false;
 bool g_dirty = false;
 bool g_readCatalog = false;
 bool g_aimVarsSyncNeeded = true;
@@ -303,6 +304,7 @@ bool g_currentCardFixed = false;
 
 // Global cross-tab search registry
 struct SearchEntry { const char* label; int tab; int sub; const char* match = nullptr; };
+constexpr char kCustomCrosshairLabel[] = "Custom Crosshair";
 constexpr SearchEntry kSearchIndex[] = {
 	// Aim -> General
 	{ "Enable Aim", 0, 0 }, { "Aim Type", 0, 0 }, { "Target Bone", 0, 0 },
@@ -319,7 +321,8 @@ constexpr SearchEntry kSearchIndex[] = {
 	// Aim -> Targets & Recoil
 	{ "Visible Bones Only", 0, 1 }, { "Ignore Teammates", 0, 1 }, { "Skip Knocked Players", 0, 1 },
 	{ "Skip Police targets", 0, 1 }, { "Skip Criminal targets", 0, 1 }, { "Skip Civilian targets", 0, 1 },
-	{ "Show FOV Circle", 0, 1 }, { "Aim Debug HUD", 0, 1 },
+	{ "Show FOV Circle", 0, 1 }, { "FOV Circle Thickness", 0, 1 }, { "FOV Circle Color", 0, 1 },
+	{ "Aim Debug HUD", 0, 1 },
 	{ "No Recoil", 0, 1 }, { "No Spread", 0, 1 }, { "Dynamic Recoil Curve", 0, 1 }, { "Curve Strength", 0, 1 },
 	// Aim -> Triggerbot
 	{ "Enable Triggerbot", 0, 2 }, { "Trigger Key", 0, 2 }, { "Trigger Bone", 0, 2 },
@@ -469,6 +472,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Transparent", 5, 0 }, { "Click-Through When Closed", 5, 0 }, { "Always On Top", 5, 0 },
 	{ "High Contrast Menu", 5, 0 }, { "Accent Colour", 5, 0 }, { "Show FPS", 5, 0 },
 	{ "Status Panel", 5, 0 }, { "Font", 5, 0 }, { "Frame Cap", 5, 0 },
+	{ kCustomCrosshairLabel, 5, 0 },
 	{ "Display Monitor", 5, 0 }, { "Menu Key", 5, 0 }, { "Panic Mode", 5, 0 },
 	{ "Transparency Key", 5, 0 }, { "Exit Key", 5, 0 },
 	{ "Panic Key", 5, 0 }, { "Re-attach Key", 5, 0 }, { "Show Backdrop", 5, 0 },
@@ -1960,6 +1964,9 @@ void DrawAimTargetsRecoil()
 		ImGui::Dummy(ImVec2(0.f, kCardGap - 7.f));
 		BeginCard("Aim Visuals", IconKind::Visuals, kCardW);
 		ToggleRow("Show FOV Circle", &ConfigInstance.Aim.ShowFov);
+		SliderFloatRow("FOV Circle Thickness", &ConfigInstance.Aim.FovCircleThicknessPx,
+			AimConfig::MinFovCircleThicknessPx, AimConfig::MaxFovCircleThicknessPx, " px");
+		ColorRow("FOV Circle Color", ConfigInstance.Aim.FovCircleColour);
 		ToggleRow("Aim Debug HUD", &ConfigInstance.Aim.ShowDebug);
 		EndCard();
 	}
@@ -2332,6 +2339,7 @@ void DrawVisualsEsp()
 	{
 		BeginCard("Player ESP", IconKind::Visuals, kCardW, 0.f, false, nullptr, true);
 		ToggleRow("Enable Player ESP", &ConfigInstance.Player.EspEnabled);
+		SliderIntRow("Font Size##plr", &ConfigInstance.Player.FontSize, 1, 24, " px");
 		ToggleRow("Hidden Player ESP", &ConfigInstance.Player.HiddenPlayerEsp);
 		ColorToggleRow("Box ESP", &ConfigInstance.Player.BoxEsp, ConfigInstance.Player.BoxColour);
 		ColorToggleRow("Distance", &ConfigInstance.Player.Distance, ConfigInstance.Player.DistanceColour);
@@ -2463,7 +2471,6 @@ void DrawVisualsEsp()
 		ColorToggleRow("Weapon Name", &ConfigInstance.Player.WeaponEsp, ConfigInstance.Player.WeaponColour);
 		ToggleRow("Weapon Sprite", &ConfigInstance.Player.WeaponSprite);
 		SliderIntRow("Max Distance##plr", &ConfigInstance.Player.MaxDistance, 0, 1500, " m");
-		SliderIntRow("Font Size##plr", &ConfigInstance.Player.FontSize, 1, 24, " px");
 		EndCard();
 
 		ImGui::Dummy(ImVec2(0.f, kCardGap - 7.f));
@@ -4129,6 +4136,52 @@ void DrawMiscServer()
 // ===========================================================================
 // TAB 5: SETTINGS
 // ===========================================================================
+void DrawCustomCrosshairSettings()
+{
+	static const char* const shapes[] = { "Cross", "T-shape", "Dot", "Circle" };
+	auto& crosshair = ConfigInstance.Overlay.Crosshair;
+	if (g_scrollToCustomCrosshair) {
+		ImGui::SetScrollFromPosY(ImGui::GetCursorPosY() - ImGui::GetScrollY(), 0.f);
+		g_scrollToCustomCrosshair = false;
+	}
+	BeginCard(kCustomCrosshairLabel, IconKind::Visuals, kCardW, 0.f, false, nullptr, true);
+	ToggleRow("Enable Custom Crosshair", &crosshair.Enabled);
+	ComboRow("Crosshair Style", &crosshair.Shape, shapes, IM_ARRAYSIZE(shapes));
+	ColorRow("Color & Opacity", crosshair.Colour);
+
+	const bool dot = crosshair.Shape == CrosshairConfig::Dot;
+	const bool circle = crosshair.Shape == CrosshairConfig::Circle;
+	const char* sizeLabel = dot ? "Dot Diameter" : circle ? "Ring Radius" : "Arm Length";
+	SliderIntRow(sizeLabel, &crosshair.Size, CrosshairConfig::MinSize, CrosshairConfig::MaxSize, " px");
+	if (!dot) {
+		SliderIntRow("Line Thickness", &crosshair.Thickness, CrosshairConfig::MinThickness, CrosshairConfig::MaxThickness, " px");
+		if (!circle)
+			SliderIntRow("Center Gap", &crosshair.Gap, 0, CrosshairConfig::MaxGap, " px");
+		ToggleRow("Center Dot", &crosshair.CenterDot);
+		if (crosshair.CenterDot)
+			SliderIntRow("Center Dot Diameter", &crosshair.CenterDotSize, CrosshairConfig::MinDotSize, CrosshairConfig::MaxDotSize, " px");
+	}
+	ToggleRow("Black Outline", &crosshair.Outline);
+	if (ButtonRow("", "Reset Appearance", 146.f)) {
+		const bool enabled = crosshair.Enabled;
+		crosshair = {};
+		crosshair.Enabled = enabled;
+	}
+
+	SectionLabel("Preview");
+	const ImVec2 previewPos = ImGui::GetCursorScreenPos();
+	const ImVec2 previewSize(ImGui::GetContentRegionAvail().x, 112.f);
+	ImGui::Dummy(previewSize);
+	if (ImGui::IsItemVisible()) {
+		ImDrawList* drawList = ImGui::GetWindowDrawList();
+		drawList->AddRectFilled(previewPos, previewPos + previewSize, IM_COL32(71, 75, 85, 255), 4.f);
+		drawList->PushClipRect(previewPos, previewPos + previewSize, true);
+		Overlay::DrawCrosshair(*drawList, previewPos + previewSize * 0.5f, crosshair);
+		drawList->PopClipRect();
+	}
+	EndCard();
+}
+
 void DrawSettingsOverlay()
 {
 
@@ -4177,6 +4230,8 @@ void DrawSettingsOverlay()
 				Overlay::SetMonitor(current);
 		}
 		EndCard();
+		ImGui::Dummy(ImVec2(0.f, kCardGap - 7.f));
+		DrawCustomCrosshairSettings();
 	}
 	ImGui::EndGroup();
 
@@ -4413,6 +4468,16 @@ void DrawSettingsConfigs(bool attached, const std::string& statusText)
 // ===========================================================================
 // CHROME: Top Bar, Sub-Tab Bar, Footer Bar
 // ===========================================================================
+void SelectSearchResult(const SearchEntry& entry)
+{
+	g_tab = entry.tab;
+	g_sub[g_tab] = entry.sub;
+	g_flashLabel = entry.match ? entry.match : entry.label;
+	g_flashTimer = 1.2f;
+	g_searchDropdownOpen = false;
+	g_scrollToCustomCrosshair = entry.label == kCustomCrosshairLabel;
+}
+
 void DrawTopBar(const ImVec2& pos, ImRect& outTabsRect, ImRect& outSearchRect, ImRect& outCloseRect)
 {
 	ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -4557,11 +4622,7 @@ void DrawTopBar(const ImVec2& pos, ImRect& outTabsRect, ImRect& outSearchRect, I
 	{
 		for (const auto& entry : kSearchIndex) {
 			if (CaseContains(entry.label, g_search)) {
-				g_tab = entry.tab;
-				g_sub[g_tab] = entry.sub;
-				g_flashLabel = entry.match ? entry.match : entry.label;
-				g_flashTimer = 1.2f;
-				g_searchDropdownOpen = false;
+				SelectSearchResult(entry);
 				break;
 			}
 		}
@@ -4627,13 +4688,8 @@ void DrawSearchDropdown(const ImRect& searchRect)
 				TextRight(font::inter_medium_small, p.x + w - 8.f,
 					RowTextY(p.y, rowH, font::inter_medium_small), C(kTextDim), pathBuf);
 
-				if (clicked) {
-					g_tab = e->tab;
-					g_sub[g_tab] = e->sub;
-					g_flashLabel = e->match ? e->match : e->label;
-					g_flashTimer = 1.2f;
-					g_searchDropdownOpen = false;
-				}
+				if (clicked)
+					SelectSearchResult(*e);
 			}
 		}
 

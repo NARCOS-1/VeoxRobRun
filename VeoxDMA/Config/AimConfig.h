@@ -74,6 +74,10 @@ class AimConfig
 
 public:
 	static constexpr int kWeaponProfileCount = 5; // 0=Rifle, 1=SMG, 2=Shotgun, 3=Pistol, 4=DMR/Sniper
+	static constexpr float MinFovCircleThicknessPx = 1.0f;
+	static constexpr float MaxFovCircleThicknessPx = 8.0f;
+	static constexpr float DefaultFovCircleThicknessPx = 1.5f;
+	inline static const D2D1::ColorF DefaultFovCircleColour = Colour(30, 120, 255, 110);
 
 	AimConfig(const std::string& name)
 	{
@@ -112,6 +116,8 @@ public:
 	int HeadOverrideBinding = VK_LSHIFT;
 	int MaxDistance = 400;  // metres
 	bool ShowFov = true;
+	float FovCircleThicknessPx = DefaultFovCircleThicknessPx;
+	D2D1::ColorF FovCircleColour = DefaultFovCircleColour;
 	// Draws the live aim state (key source, candidate count, chosen target,
 	// pixel delta, write verdict and the reason the loop stopped) in the
 	// top-left corner.
@@ -255,6 +261,11 @@ public:
 		j[ConfigName][LIT("HeadOverrideBinding")] = HeadOverrideBinding;
 		j[ConfigName][LIT("MaxDistance")] = MaxDistance;
 		j[ConfigName][LIT("ShowFov")] = ShowFov;
+		j[ConfigName][LIT("FovCircleThicknessPx")] = FovCircleThicknessPx;
+		j[ConfigName][LIT("FovCircleColour")] = {
+			{ LIT("r"), FovCircleColour.r }, { LIT("g"), FovCircleColour.g },
+			{ LIT("b"), FovCircleColour.b }, { LIT("a"), FovCircleColour.a }
+		};
 		j[ConfigName][LIT("ShowDebug")] = ShowDebug;
 		j[ConfigName][LIT("VisibleBonesOnly")] = VisibleBonesOnly;
 		j[ConfigName][LIT("ControllerEnabled")] = ControllerEnabled;
@@ -326,6 +337,8 @@ public:
 		BoneSwitchDelay = 100;
 		DynamicFov = false;
 		MinDynamicFov = 5;
+		FovCircleThicknessPx = DefaultFovCircleThicknessPx;
+		FovCircleColour = DefaultFovCircleColour;
 		HeadOverrideBinding = VK_LSHIFT;
 		KeepLockAfterVehicleExit = true;
 		if (!j.contains(ConfigName))
@@ -359,6 +372,15 @@ public:
 			Hotkey::LegacyAim, VK_LSHIFT, Hotkey::AimInputs | Hotkey::AllowOff);
 		MaxDistance = j[ConfigName].value(LIT("MaxDistance"), MaxDistance);
 		ShowFov = j[ConfigName].value(LIT("ShowFov"), ShowFov);
+		FovCircleThicknessPx = std::clamp(aim.value(LIT("FovCircleThicknessPx"), FovCircleThicknessPx),
+			MinFovCircleThicknessPx, MaxFovCircleThicknessPx);
+		const auto fovColour = aim.find(LIT("FovCircleColour"));
+		if (fovColour != aim.end() && fovColour->is_object()) {
+			FovCircleColour.r = fovColour->value(LIT("r"), FovCircleColour.r);
+			FovCircleColour.g = fovColour->value(LIT("g"), FovCircleColour.g);
+			FovCircleColour.b = fovColour->value(LIT("b"), FovCircleColour.b);
+			FovCircleColour.a = fovColour->value(LIT("a"), FovCircleColour.a);
+		}
 		ShowDebug = j[ConfigName].value(LIT("ShowDebug"), ShowDebug);
 		VisibleBonesOnly = j[ConfigName].value(LIT("VisibleBonesOnly"), VisibleBonesOnly);
 		ControllerEnabled = j[ConfigName].value(LIT("ControllerEnabled"), ControllerEnabled);

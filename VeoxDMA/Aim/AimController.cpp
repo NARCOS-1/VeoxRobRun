@@ -3564,7 +3564,7 @@ void Draw()
     radius = (std::min)(radius, std::hypot(display.x * 0.5f, display.y * 0.5f));
     ImDrawList* drawList = ImGui::GetBackgroundDrawList();
     const ImVec2 center(display.x * 0.5f, display.y * 0.5f);
-    drawList->AddCircle(center, radius, IM_COL32(30, 120, 255, 110), 96, 1.5f);
+    drawList->AddCircle(center, radius, Esp::ShadeColour(cfg.FovCircleColour), 96, cfg.FovCircleThicknessPx);
 }
 
 void DrawDebug()

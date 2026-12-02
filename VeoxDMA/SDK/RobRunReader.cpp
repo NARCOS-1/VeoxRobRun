@@ -1437,7 +1437,7 @@ static std::uintptr_t ResolveStaticSingleton(const char* className,
 static std::uintptr_t FindGameObject(const char* targetName)
 {
     if (!upBase) return 0;
-    const std::uintptr_t gom = ReadPtr(upBase + 0x2230768);
+    const std::uintptr_t gom = ReadPtr(upBase + rr::UnityPlayerRva::GameObjectManager);
     if (!gom) return 0;
     std::uintptr_t node = ReadPtr(gom + 0x20);
     const std::uintptr_t sentinel = gom + 0x18;
@@ -3430,6 +3430,7 @@ static bool ReadRectTransformUiBounds(std::uintptr_t managedRect, RectTransformC
 namespace {
 
 constexpr std::int32_t kMaxLootSlots = 256;
+constexpr std::uint64_t kMaxLootSlotAgeMs = 250;
 
 void ReportLootPreview(std::string_view status)
 {
@@ -3670,7 +3671,7 @@ void PublishLootLabels(const LootGridCache& grid, std::uint64_t now)
     NormalizeLootBounds(grid.viewport, preview->viewportMin, preview->viewportMax);
     preview->labels.reserve(grid.slots.size());
     for (const auto& [address, slot] : grid.slots) {
-        if (now - slot.confirmedMs < LootPreview::MaxAgeMs)
+        if (now - slot.confirmedMs < kMaxLootSlotAgeMs)
             preview->labels.push_back(slot.label);
     }
     if (preview->labels.empty())
@@ -3702,7 +3703,7 @@ bool SameLootBounds(const Vector2& a, const Vector2& b, const RectTransformCache
         std::fabs(a.y - b.y) * viewport.uiScreenH <= 1.f;
 }
 
-void ReadLootLabels(LootGridCache& grid, std::uint64_t now)
+void ReadLootLabels(LootGridCache& grid)
 {
     std::uintptr_t list{};
     if (!ReadLootPointer(grid.reveal + rr::InventoryCellsRevealUpdater::Updaters, list))
@@ -3742,6 +3743,7 @@ void ReadLootLabels(LootGridCache& grid, std::uint64_t now)
         }
     }
 
+    const auto slotsConfirmedMs = GetTickCount64();
     const std::size_t previouslyCached = grid.slots.size();
     const std::unordered_set<std::uintptr_t> currentSlots(updaters.begin(), updaters.end());
     std::erase_if(grid.slots, [&](const auto& entry) { return !currentSlots.contains(entry.first); });
@@ -3771,27 +3773,28 @@ void ReadLootLabels(LootGridCache& grid, std::uint64_t now)
             grid.slots.erase(cached);
             continue;
         }
-        slot.confirmedMs = now;
+        slot.confirmedMs = slotsConfirmedMs;
         if (anchor == fields.size()) anchor = i;
     }
     if (grid.slots.size() != previouslyCached)
-        PublishLootLabels(grid, now);
+        PublishLootLabels(grid, slotsConfirmedMs);
 
     if (firstHidden == fields.size()) {
-        PublishLootLabels(grid, now);
+        PublishLootLabels(grid, slotsConfirmedMs);
         ReportLootPreview("No verified hidden slots in the active grid");
         return;
     }
 
     const auto inventoryView = fields[firstInView != fields.size() ? firstInView : firstHidden].inventoryView;
+    const bool viewChanged = inventoryView != grid.inventoryView;
     UiRectReadSample sample{ g_lootPreview.rectFieldsOffset, {} };
     RectTransformCache viewport;
     if (!ReadLootViewport(inventoryView, sample, viewport)) {
-        if (inventoryView != grid.inventoryView) {
+        if (viewChanged) {
             grid.slots.clear();
             g_publishedLootPreview.store(nullptr);
         } else {
-            PublishLootLabels(grid, now);
+            PublishLootLabels(grid, GetTickCount64());
         }
         return;
     }
@@ -3799,7 +3802,7 @@ void ReadLootLabels(LootGridCache& grid, std::uint64_t now)
     Vector2 viewMin, viewMax, oldMin, oldMax;
     NormalizeLootBounds(viewport, viewMin, viewMax);
     if (grid.viewport.valid) NormalizeLootBounds(grid.viewport, oldMin, oldMax);
-    bool layoutChanged = inventoryView != grid.inventoryView || !grid.viewport.valid ||
+    bool layoutChanged = viewChanged || !grid.viewport.valid ||
         !SameLootBounds(viewMin, oldMin, viewport) || !SameLootBounds(viewMax, oldMax, viewport) ||
         viewport.managed != grid.viewport.managed || viewport.uiScreenW != grid.viewport.uiScreenW ||
         viewport.uiScreenH != grid.viewport.uiScreenH;
@@ -3810,7 +3813,7 @@ void ReadLootLabels(LootGridCache& grid, std::uint64_t now)
         std::uintptr_t rect{};
         ++layoutsRead;
         if (!ReadLootSlotBounds(fields[anchor], sample, viewport, rect, min, max)) {
-            PublishLootLabels(grid, now);
+            PublishLootLabels(grid, GetTickCount64());
             return;
         }
         layoutChanged = rect != old.rect || !SameLootBounds(min, old.label.min, viewport) ||
@@ -3822,7 +3825,8 @@ void ReadLootLabels(LootGridCache& grid, std::uint64_t now)
 
     if (layoutChanged) {
         grid.slots.clear();
-        g_publishedLootPreview.store(nullptr);
+        // For the same view, replace the published labels after the new layout is verified.
+        if (viewChanged) g_publishedLootPreview.store(nullptr);
     }
     grid.inventoryView = inventoryView;
     grid.viewport = viewport;
@@ -3869,10 +3873,10 @@ void ReadLootLabels(LootGridCache& grid, std::uint64_t now)
         label.min = min;
         label.max = max;
         updates.emplace_back(updaters[i], CachedLootLabel{
-            field.klass, field.item, field.content, rect, field.index, now, std::move(label)});
+            field.klass, field.item, field.content, rect, field.index, GetTickCount64(), std::move(label)});
     }
     if (grid.slots.size() != beforeLayouts)
-        PublishLootLabels(grid, now);
+        PublishLootLabels(grid, GetTickCount64());
 
     std::uintptr_t current{}, container{}, confirmedList{}, gameModel{}, battle{};
     if (!ReadLootPointer(grid.dialog + rr::InventoryDialogModel::CurrentInventoryModel, current) ||
@@ -3893,8 +3897,8 @@ void ReadLootLabels(LootGridCache& grid, std::uint64_t now)
 
     for (auto& [address, label] : updates)
         grid.slots.insert_or_assign(address, std::move(label));
-    grid.layoutConfirmedMs = now;
-    PublishLootLabels(grid, now);
+    grid.layoutConfirmedMs = GetTickCount64();
+    PublishLootLabels(grid, grid.layoutConfirmedMs);
     ReportLootPreview("Refreshing verified slot labels");
 }
 
@@ -3966,7 +3970,7 @@ void UpdateLootPreview()
     if (!ReadLootPointer(grid.reveal + rr::InventoryCellsRevealUpdater::RevealContainerModel, revealContainer))
         return;
     if (revealContainer != container) { ClearLootGrid(); return; }
-    ReadLootLabels(grid, now);
+    ReadLootLabels(grid);
 }
 } // namespace
 

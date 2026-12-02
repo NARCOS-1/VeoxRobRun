@@ -1437,7 +1437,7 @@ static std::uintptr_t ResolveStaticSingleton(const char* className,
 static std::uintptr_t FindGameObject(const char* targetName)
 {
     if (!upBase) return 0;
-    const std::uintptr_t gom = ReadPtr(upBase + 0x2230768);
+    const std::uintptr_t gom = ReadPtr(upBase + rr::UnityPlayerRva::GameObjectManager);
     if (!gom) return 0;
     std::uintptr_t node = ReadPtr(gom + 0x20);
     const std::uintptr_t sentinel = gom + 0x18;

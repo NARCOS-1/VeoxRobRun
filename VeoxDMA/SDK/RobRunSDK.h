@@ -2,7 +2,7 @@
 #include <cstdint>
 
 // ============================================================
-// ROB RUN - Steam 4262460 - Build 27059819
+// ROB RUN - installed build observed 2026-12-02 (game build ID unknown)
 //
 // Canonical memory reference for the supported build. Every offset in this
 // header is tied to the PE fingerprint below. If the game updates, re-verify
@@ -15,22 +15,24 @@
 
 namespace rr {
 
-inline constexpr const char* kBuild = "27059819";
-inline constexpr std::uint32_t kPeTimestamp = 0x6B0EC449u;
-inline constexpr std::uint32_t kPeSizeOfImage = 0x09085000u;
+inline constexpr const char* kBuild = "2026-12-02 (build ID unknown)";
+inline constexpr std::uint32_t kPeTimestamp = 0x6B104BA5u;
+inline constexpr std::uint32_t kPeSizeOfImage = 0x0905F000u;
 inline constexpr const char* kGameAssemblySha256 =
-    "94c2170240de55f755a3cc6f233c7cd5e11277ef721186ed51b4437fba2f29871";
-inline constexpr std::uint32_t kUnityPlayerPeTimestamp = 0x6A28669Fu;
-inline constexpr std::uint32_t kUnityPlayerPeSizeOfImage = 0x02426000u;
+    "1acc9a95ccc2fc2a5c4d202b41124b612a63e155a61d83201ed4f1458e4bf2d5";
+inline constexpr std::uint32_t kUnityPlayerPeTimestamp = 0x6AF4D650u;
+inline constexpr std::uint32_t kUnityPlayerPeSizeOfImage = 0x02470000u;
 inline constexpr const wchar_t* kProcess = L"ROB RUN.exe";
 inline constexpr const wchar_t* kModule = L"GameAssembly.dll";
 inline constexpr const wchar_t* kUnityModule = L"UnityPlayer.dll";
 
 // ------------------------------------------------------------------
-// Module-relative metadata slots (live verified)
+// Module-relative metadata slots
 // ------------------------------------------------------------------
 namespace ClassTable {
-inline constexpr std::uintptr_t Slot = 0x86D94D0;
+// Signature-derived from the installed 2026-12-02 GameAssembly. The resolver
+// validates this candidate and scans the accessor if the runtime table differs.
+inline constexpr std::uintptr_t Slot = 0x86B6E50;
 // Not consumed by the overlay. Retained from the previous build and not
 // re-verified; the resolver above is the only metadata slot in use.
 inline constexpr std::uintptr_t MetadataHeaderSlot = 0x8625550;
@@ -39,18 +41,18 @@ inline constexpr std::uintptr_t MetadataHeaderSlot = 0x8625550;
 // Loaded class indices are capture-specific. They are useful as a fast path,
 // but every resolved pointer must still be validated by class identity.
 namespace ClassIndex {
-inline constexpr int BattleCharacterModel       = 4321;
-inline constexpr int CharacterTransformModel    = 3438;
-inline constexpr int BattleEntitiesModel        = 5522;
-inline constexpr int BattleEntitiesUpdater      = 5529;
-inline constexpr int BattleModel                = 5532;
-inline constexpr int BattleCameraModel          = 7898;
-inline constexpr int PlayerEntityModel          = 8702;
-inline constexpr int BattleCharacterEntityModel = 9047;
-inline constexpr int GameGame                   = 29485;
-inline constexpr int GameGameModel              = 29486;
-inline constexpr int CinemachineBrain           = 29675;
-inline constexpr int CinemachineCore            = 29772;
+inline constexpr int BattleCharacterModel       = 4319;
+inline constexpr int CharacterTransformModel    = 3436;
+inline constexpr int BattleEntitiesModel        = 5516;
+inline constexpr int BattleEntitiesUpdater      = 5523;
+inline constexpr int BattleModel                = 5526;
+inline constexpr int BattleCameraModel          = 7892;
+inline constexpr int PlayerEntityModel           = 8696;
+inline constexpr int BattleCharacterEntityModel = 9041;
+inline constexpr int GameGame                   = 29399;
+inline constexpr int GameGameModel              = 29400;
+inline constexpr int CinemachineBrain           = 29585;
+inline constexpr int CinemachineCore            = 29682;
 }
 
 // ------------------------------------------------------------------
@@ -141,9 +143,9 @@ inline constexpr std::int32_t entry_allocated_min = -1;
 // ------------------------------------------------------------------
 namespace Game {
 inline constexpr std::uintptr_t ActiveUpdaters = 0x20; // List<reference>
-inline constexpr std::uintptr_t BuiltInModel   = 0xD8;
-inline constexpr std::uintptr_t GameModel      = 0xE0; // TpmEkProbeRunner inserted at 0xD0
-inline constexpr std::uintptr_t PaymentsProcessor = 0xE8;
+inline constexpr std::uintptr_t BuiltInModel   = 0xD0;
+inline constexpr std::uintptr_t GameModel      = 0xD8;
+inline constexpr std::uintptr_t PaymentsProcessor = 0xE0;
 }
 
 namespace GameModel {
@@ -649,6 +651,7 @@ inline constexpr std::uintptr_t scale       = 0x20; // float4, xyz used
 
 // UnityPlayer get_position icall and traced native implementation.
 namespace UnityPlayerRva {
+inline constexpr std::uintptr_t GameObjectManager       = 0x02277BB8;
 inline constexpr std::uintptr_t get_position_icall = 0x000CCA20;
 inline constexpr std::uintptr_t native_impl_a      = 0x006684F0;
 inline constexpr std::uintptr_t native_impl_b      = 0x00059AF0;
@@ -1623,7 +1626,7 @@ inline constexpr std::uintptr_t MethodReturnType = 0xCA60;
 inline constexpr std::uintptr_t TypeCode        = 0x73E360;
 }
 
-// Legacy TypeInfo singletons. The verified root path is Game+0xE0 ->
+// Legacy TypeInfo singletons. The metadata-checked root path is Game+0xD8 ->
 // GameModel+0x10 -> BattleModel; these remain as an unverified fallback for
 // sessions where the Game object has not been located yet. The AOB class-table
 // fallback does not depend on these RVAs.
@@ -1634,13 +1637,13 @@ inline constexpr std::uintptr_t BattleEntitiesModel        = 0x81C2048;
 inline constexpr std::uintptr_t BattleEntitiesUpdater      = 0x827B650;
 inline constexpr std::uintptr_t BattleCharacterEntityModel = 0x81BB720;
 inline constexpr std::uintptr_t PlayerEntityModel          = 0x81F8398;
-inline constexpr std::uintptr_t BattleCameraModel          = 0x8271BD0;
+inline constexpr std::uintptr_t BattleCameraModel          = 0x8253190;
 inline constexpr std::uintptr_t ClientCharacterSlotsModel  = 0x816E270;
 inline constexpr std::uintptr_t GlobalModel                = 0x813B310;
-inline constexpr std::uintptr_t WorldEntitiesModel         = 0x8262210;
-inline constexpr std::uintptr_t BattleCharacterModel       = 0x82758F8;
+inline constexpr std::uintptr_t WorldEntitiesModel         = 0x8241CF8;
+inline constexpr std::uintptr_t BattleCharacterModel       = 0x8256F50;
 inline constexpr std::uintptr_t GameModel                  = 0x81EF118;
-inline constexpr std::uintptr_t GameModels                 = 0x81EF2A8;
+inline constexpr std::uintptr_t GameModels                 = 0x81D0150;
 inline constexpr std::uintptr_t EnvironmentPresetsDescription = 0x81B8758;
 inline constexpr std::uintptr_t EnvironmentPresets         = EnvironmentPresetsDescription;
 inline constexpr std::uintptr_t BattleDistancesConfigs    = 0x827AE40;

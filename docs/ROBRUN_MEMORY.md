@@ -15,13 +15,16 @@ pointer, class identity, field offset and finite value before use.
 | Item | Value |
 | --- | --- |
 | Process | `ROB RUN.exe` |
-| Steam build | `27059819` |
+| Game build ID | Unknown (installed files observed 2026-12-02) |
 | Code module | `GameAssembly.dll` |
-| PE TimeDateStamp | `0x6B0EC449` |
-| PE SizeOfImage | `0x09085000` |
-| GameAssembly SHA-256 | `94c2170240de55f755a3cc6f233c7cd5e11277ef721186ed51b4437fba2f29871` |
-| UnityPlayer PE TimeDateStamp | `0x6A28669F` (unchanged) |
-| UnityPlayer PE SizeOfImage | `0x02426000` (unchanged) |
+| GameAssembly PE TimeDateStamp | `0x6B104BA5` |
+| GameAssembly PE SizeOfImage | `0x0905F000` |
+| GameAssembly SHA-256 | `1acc9a95ccc2fc2a5c4d202b41124b612a63e155a61d83201ed4f1458e4bf2d5` |
+| UnityPlayer PE TimeDateStamp | `0x6AF4D650` |
+| UnityPlayer PE SizeOfImage | `0x02470000` |
+
+The current PE fingerprints and IL2CPP metadata were checked from the installed
+files. The game was not running, so this build has not been live-verified.
 
 Offsets below are specific to this build. Native pointers, module bases and
 object addresses must be resolved per session.
@@ -42,7 +45,7 @@ All offsets are hexadecimal unless explicitly marked decimal.
 
 ## Il2Cpp objects and metadata
 
-**Live verified**
+**Offset map (latest static checks are recorded in the [issue note](issues/2026-12-02-installed-build.md))**
 
 | Address / field | Value |
 | --- | --- |
@@ -129,12 +132,15 @@ Implementation: `RobRunMemory::ReadDictInt`, `ReadDictRef`, `ReadList`,
 
 ## Game and entity roots
 
-**Live verified**
+**Current metadata / static check**
 
 | Address / field | Value |
 | --- | --- |
+| `UnityPlayer.dll +0x2277BB8` | `GameObjectManager*` |
 | `Game.Game +0x20` | active updater `List<reference>` |
-| `Game.Game +0xE0` | `Game.GameModel*` (0xD0-0xD8 are other fields in this build) |
+| `Game.Game +0xD0` | `BuiltInModel*` |
+| `Game.Game +0xD8` | `Game.GameModel*` |
+| `Game.Game +0xE0` | `PaymentsProcessor*` |
 | `Game.GameModel +0x10` | `Game.Battle.BattleModel*` |
 | `BattleModel +0x518` | `WorldEntitiesModel*` (current offset set) |
 | `BattleEntitiesModel +0x60` | `WorldEntitiesModel*` fallback |
@@ -918,7 +924,7 @@ Implementation: `Il2Cpp::VerifyFingerprint`, `VerifyAccessors`,
 ## Module-relative metadata slots
 
 ```text
-class_table_slot     = GameAssembly.dll + 0x86D94D0
+class_table_slot     = GameAssembly.dll + 0x86B6E50
 metadata_header_slot = not re-verified (unused by the overlay)
 
 class = Q(Q(GameAssemblyBase + class_table_slot) + classIndex*8)
@@ -932,9 +938,10 @@ dereferences to a table of printable `Il2CppClass` pointers, the resolver scans
 48 63 C8 48 8B 05 ?? ?? ?? ?? 48 8B 04 C8 C3
 ```
 
-This signature is unique in the supported build and resolves to
-`0x86D94D0`. The scan is chunked (1 MiB), cached for the session, and only runs
-when the header slot fails validation. `RobRunReader` then falls back to
+The signature occurs once in the installed 2026-12-02 binary and resolves to
+`0x86B6E50` (static scan; runtime table validation is still required). The scan
+is chunked (1 MiB), cached for the session, and only runs when the header slot
+fails validation. `RobRunReader` then falls back to
 `FindClassByName("BattleModel")` / `FindClassByName("BattleEntitiesUpdater")`
 plus the class static field, so a shifted TypeInfo RVA no longer blocks
 attach. That fallback is rate-limited to one attempt every three seconds.

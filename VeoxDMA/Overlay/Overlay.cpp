@@ -399,6 +399,14 @@ void DrawFps()
 	dl->AddText(font, size, ImVec2(10.f, 10.f), IM_COL32(0, 255, 0, 255), buf);
 }
 
+void DrawLiveCrosshair()
+{
+	const auto& config = ConfigInstance.Overlay.Crosshair;
+	const auto* viewport = ImGui::GetMainViewport();
+	if (config.Enabled && viewport->Size.x > 0.f && viewport->Size.y > 0.f)
+		Overlay::DrawCrosshair(*ImGui::GetBackgroundDrawList(), viewport->GetCenter(), config);
+}
+
 void DrawDebugOverlay()
 {
 #ifdef _DEBUG
@@ -458,6 +466,65 @@ void DrawDebugOverlay()
 // ---- public API -----------------------------------------------------------
 
 namespace Overlay {
+
+void DrawCrosshair(ImDrawList& drawList, const ImVec2& center, const CrosshairConfig& config)
+{
+	const auto& colour = config.Colour;
+	const ImU32 fill = ImGui::ColorConvertFloat4ToU32(ImVec4(colour.r, colour.g, colour.b, colour.a));
+	const ImU32 blackOutline = fill & IM_COL32_A_MASK;
+	if (blackOutline == 0)
+		return;
+
+	const float size = static_cast<float>(config.Size);
+	const float thickness = static_cast<float>(config.Thickness);
+	const float gap = static_cast<float>(config.Gap);
+	const float reach = gap + size;
+	const float halfThickness = thickness * 0.5f;
+
+	auto drawShape = [&](ImU32 color, float border) {
+		switch (config.Shape) {
+		case CrosshairConfig::Dot:
+			drawList.AddCircleFilled(center, size * 0.5f + border, color);
+			return;
+		case CrosshairConfig::Circle: {
+			const float outerRadius = size + border;
+			const float stroke = thickness + 2.f * border;
+			if (outerRadius - stroke < 1.f)
+				drawList.AddCircleFilled(center, outerRadius, color);
+			else
+				drawList.AddCircle(center, outerRadius - stroke * 0.5f + 0.5f, color, 0, stroke);
+			break;
+		}
+		default: {
+			auto arm = [&](float left, float top, float right, float bottom) {
+				drawList.AddRectFilled(ImVec2(center.x + left - border, center.y + top - border),
+					ImVec2(center.x + right + border, center.y + bottom + border), color);
+			};
+			if (gap == 0.f) {
+				arm(-reach, -halfThickness, reach, halfThickness);
+			} else {
+				arm(-reach, -halfThickness, -gap, halfThickness);
+				arm(gap, -halfThickness, reach, halfThickness);
+			}
+			// Trim touching vertical arms at zero gap so translucent strokes don't overlap.
+			if (gap != 0.f || halfThickness < reach) {
+				const float inner = gap == 0.f ? halfThickness + 2.f * border : gap;
+				if (config.Shape != CrosshairConfig::TShape)
+					arm(-halfThickness, -reach, halfThickness, -inner);
+				arm(-halfThickness, inner, halfThickness, reach);
+			}
+			break;
+		}
+		}
+
+		if (config.CenterDot)
+			drawList.AddCircleFilled(center, config.CenterDotSize * 0.5f + border, color);
+	};
+
+	if (config.Outline)
+		drawShape(blackOutline, 1.f);
+	drawShape(fill, 0.f);
+}
 
 bool MenuOpen() { return g_menuOpen.load(std::memory_order_acquire); }
 
@@ -817,6 +884,7 @@ int Run(HINSTANCE instance, const wchar_t* title, const wchar_t* windowClass,
 		{
 			DrawFps();
 			if (callbacks.draw) callbacks.draw();
+			DrawLiveCrosshair();
 			OverlayNotify::Draw();
 			DrawDebugOverlay();
 		}

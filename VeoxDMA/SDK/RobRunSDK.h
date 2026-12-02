@@ -16,10 +16,10 @@
 namespace rr {
 
 inline constexpr const char* kBuild = "2026-12-02 (build ID unknown)";
-inline constexpr std::uint32_t kPeTimestamp = 0x6B104BA5u;
-inline constexpr std::uint32_t kPeSizeOfImage = 0x0905F000u;
+inline constexpr std::uint32_t kPeTimestamp = 0x6B107143u;
+inline constexpr std::uint32_t kPeSizeOfImage = 0x09060000u;
 inline constexpr const char* kGameAssemblySha256 =
-    "1acc9a95ccc2fc2a5c4d202b41124b612a63e155a61d83201ed4f1458e4bf2d5";
+    "66b144c2c0010d84bc2343a9f55e66e61db53eae8b986ebf4ce9360cc85ba401";
 inline constexpr std::uint32_t kUnityPlayerPeTimestamp = 0x6AF4D650u;
 inline constexpr std::uint32_t kUnityPlayerPeSizeOfImage = 0x02470000u;
 inline constexpr const wchar_t* kProcess = L"ROB RUN.exe";
@@ -32,7 +32,7 @@ inline constexpr const wchar_t* kUnityModule = L"UnityPlayer.dll";
 namespace ClassTable {
 // Signature-derived from the installed 2026-12-02 GameAssembly. The resolver
 // validates this candidate and scans the accessor if the runtime table differs.
-inline constexpr std::uintptr_t Slot = 0x86B6E50;
+inline constexpr std::uintptr_t Slot = 0x86B7F50;
 // Not consumed by the overlay. Retained from the previous build and not
 // re-verified; the resolver above is the only metadata slot in use.
 inline constexpr std::uintptr_t MetadataHeaderSlot = 0x8625550;
@@ -1629,29 +1629,31 @@ inline constexpr std::uintptr_t TypeCode        = 0x73E360;
 // Legacy TypeInfo singletons. The metadata-checked root path is Game+0xD8 ->
 // GameModel+0x10 -> BattleModel; these remain as an unverified fallback for
 // sessions where the Game object has not been located yet. The AOB class-table
-// fallback does not depend on these RVAs.
+// fallback does not depend on these RVAs. Values below are from the current
+// GameAssembly's TypeInfo entries in script.json; runtime pointers remain guarded
+// by class-identity checks at their use sites.
 namespace TypeInfo {
-inline constexpr std::uintptr_t UnityCamera                = 0x80F3C10;
-inline constexpr std::uintptr_t BattleModel                = 0x81C59A0;
-inline constexpr std::uintptr_t BattleEntitiesModel        = 0x81C2048;
-inline constexpr std::uintptr_t BattleEntitiesUpdater      = 0x827B650;
-inline constexpr std::uintptr_t BattleCharacterEntityModel = 0x81BB720;
-inline constexpr std::uintptr_t PlayerEntityModel          = 0x81F8398;
-inline constexpr std::uintptr_t BattleCameraModel          = 0x8253190;
-inline constexpr std::uintptr_t ClientCharacterSlotsModel  = 0x816E270;
-inline constexpr std::uintptr_t GlobalModel                = 0x813B310;
-inline constexpr std::uintptr_t WorldEntitiesModel         = 0x8241CF8;
-inline constexpr std::uintptr_t BattleCharacterModel       = 0x8256F50;
-inline constexpr std::uintptr_t GameModel                  = 0x81EF118;
-inline constexpr std::uintptr_t GameModels                 = 0x81D0150;
-inline constexpr std::uintptr_t EnvironmentPresetsDescription = 0x81B8758;
+inline constexpr std::uintptr_t UnityCamera                = 0x818E7C8;
+inline constexpr std::uintptr_t BattleModel                = 0x82618B8;
+inline constexpr std::uintptr_t BattleEntitiesModel        = 0x825DB00;
+inline constexpr std::uintptr_t BattleEntitiesUpdater      = 0x825DFE0;
+inline constexpr std::uintptr_t BattleCharacterEntityModel = 0x8256E20;
+inline constexpr std::uintptr_t PlayerEntityModel          = 0x8187048;
+inline constexpr std::uintptr_t BattleCameraModel          = 0x82543E0;
+inline constexpr std::uintptr_t ClientCharacterSlotsModel  = 0x820A3E0;
+inline constexpr std::uintptr_t GlobalModel                = 0x81D87F0;
+inline constexpr std::uintptr_t WorldEntitiesModel         = 0x8242F48;
+inline constexpr std::uintptr_t BattleCharacterModel       = 0x82581A0;
+inline constexpr std::uintptr_t GameModel                  = 0x81D1208;
+inline constexpr std::uintptr_t GameModels                 = 0x81D13A0;
+inline constexpr std::uintptr_t EnvironmentPresetsDescription = 0x819A790;
 inline constexpr std::uintptr_t EnvironmentPresets         = EnvironmentPresetsDescription;
-inline constexpr std::uintptr_t BattleDistancesConfigs    = 0x827AE40;
-inline constexpr std::uintptr_t InventorySlot              = 0x82AE360;
-inline constexpr std::uintptr_t CumulativeCargoDescriptions = 0x822A550;
-inline constexpr std::uintptr_t StorageDescriptions         = 0x82AF320;
-inline constexpr std::uintptr_t ShelvingDescriptions         = 0x8271E00;
-inline constexpr std::uintptr_t BlindedEffect              = 0x81DC358; // new offset set
+inline constexpr std::uintptr_t BattleDistancesConfigs    = 0x825D620;
+inline constexpr std::uintptr_t InventorySlot              = 0x828FD48;
+inline constexpr std::uintptr_t CumulativeCargoDescriptions = 0x8243538;
+inline constexpr std::uintptr_t StorageDescriptions         = 0x8290FE8;
+inline constexpr std::uintptr_t ShelvingDescriptions         = 0x8254478;
+inline constexpr std::uintptr_t BlindedEffect              = 0x82790F0;
 }
 
 } // namespace rr

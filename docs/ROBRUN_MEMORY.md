@@ -17,14 +17,15 @@ pointer, class identity, field offset and finite value before use.
 | Process | `ROB RUN.exe` |
 | Game build ID | Unknown (installed files observed 2026-12-02) |
 | Code module | `GameAssembly.dll` |
-| GameAssembly PE TimeDateStamp | `0x6B104BA5` |
-| GameAssembly PE SizeOfImage | `0x0905F000` |
-| GameAssembly SHA-256 | `1acc9a95ccc2fc2a5c4d202b41124b612a63e155a61d83201ed4f1458e4bf2d5` |
+| GameAssembly PE TimeDateStamp | `0x6B107143` |
+| GameAssembly PE SizeOfImage | `0x09060000` |
+| GameAssembly SHA-256 | `66b144c2c0010d84bc2343a9f55e66e61db53eae8b986ebf4ce9360cc85ba401` |
 | UnityPlayer PE TimeDateStamp | `0x6AF4D650` |
 | UnityPlayer PE SizeOfImage | `0x02470000` |
 
 The current PE fingerprints and IL2CPP metadata were checked from the installed
 files. The game was not running, so this build has not been live-verified.
+The UnityPlayer fingerprint is unchanged from the preceding 2026-12-02 snapshot.
 
 Offsets below are specific to this build. Native pointers, module bases and
 object addresses must be resolved per session.
@@ -136,7 +137,7 @@ Implementation: `RobRunMemory::ReadDictInt`, `ReadDictRef`, `ReadList`,
 
 | Address / field | Value |
 | --- | --- |
-| `UnityPlayer.dll +0x2277BB8` | `GameObjectManager*` |
+| `UnityPlayer.dll +0x2277BB8` | `GameObjectManager*` (same UnityPlayer binary) |
 | `Game.Game +0x20` | active updater `List<reference>` |
 | `Game.Game +0xD0` | `BuiltInModel*` |
 | `Game.Game +0xD8` | `Game.GameModel*` |
@@ -212,7 +213,7 @@ the canonical offset map.
 | `FakeSpreadModel +0x14` | air |
 | `FakeSpreadModel +0x18` | move |
 | `BattlePlayerCapacity` | `320` |
-| `TypeInfo.BlindedEffect` | RVA not re-verified for this build |
+| `TypeInfo.BlindedEffect` | `0x82790F0` |
 
 Other aliases from the new set: `PrimitiveData.ModelData = 0x10`,
 `InventoryItemDescription.EnumItemIndex = 0x18`,
@@ -924,7 +925,7 @@ Implementation: `Il2Cpp::VerifyFingerprint`, `VerifyAccessors`,
 ## Module-relative metadata slots
 
 ```text
-class_table_slot     = GameAssembly.dll + 0x86B6E50
+class_table_slot     = GameAssembly.dll + 0x86B7F50
 metadata_header_slot = not re-verified (unused by the overlay)
 
 class = Q(Q(GameAssemblyBase + class_table_slot) + classIndex*8)
@@ -939,7 +940,7 @@ dereferences to a table of printable `Il2CppClass` pointers, the resolver scans
 ```
 
 The signature occurs once in the installed 2026-12-02 binary and resolves to
-`0x86B6E50` (static scan; runtime table validation is still required). The scan
+`0x86B7F50` (static scan; runtime table validation is still required). The scan
 is chunked (1 MiB), cached for the session, and only runs when the header slot
 fails validation. `RobRunReader` then falls back to
 `FindClassByName("BattleModel")` / `FindClassByName("BattleEntitiesUpdater")`

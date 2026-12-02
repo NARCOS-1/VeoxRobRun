@@ -1697,6 +1697,15 @@ inline const std::string& GetWebRadarHtml()
     return cargo.length ? cargo : ["Empty"];
   }
 
+  function setHouseLine(row, line) {
+    if (typeof line === "string") {
+      row.textContent = line;
+    } else {
+      row.textContent = line?.text ?? "";
+      if (line?.color) row.style.color = line.color;
+    }
+  }
+
   function moneyTableStatus(bench, now) {
     const duration = houseDuration(bench.readyAtMs, bench.timerObservedAtMs || now);
     return duration ? "ETA " + duration : bench.readyAtMs ? "Finishing" : bench.status;
@@ -1757,7 +1766,7 @@ inline const std::string& GetWebRadarHtml()
     const details = document.createDocumentFragment();
     function line(text, className) {
       const row = document.createElement("div");
-      row.textContent = text;
+      setHouseLine(row, text);
       if (className) row.className = className;
       details.appendChild(row);
     }
@@ -2140,10 +2149,10 @@ inline const std::string& GetWebRadarHtml()
         name.className = "workbench-card-name";
         name.textContent = benches.length > 1 ? (index + 1) + ". " + bench.name : bench.name;
         section.appendChild(name);
-        for (const text of workbenchLines(bench, now).slice(1)) {
+        for (const item of workbenchLines(bench, now).slice(1)) {
           const row = document.createElement("div");
           row.className = "workbench-card-cargo";
-          row.textContent = text;
+          setHouseLine(row, item);
           section.appendChild(row);
         }
         details.appendChild(section);

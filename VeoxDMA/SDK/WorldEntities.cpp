@@ -2734,20 +2734,22 @@ static int ReadPlantTarget(std::string_view id, bool growingBush)
         ? points : 0;
 }
 
-static void ReadPlantProgress(const RobRunMemory::RefDictEntry& entry, std::uintptr_t description,
+static void ReadPlantProgress(const RobRunMemory::RefDictEntry& entry,
     std::uintptr_t cargoData, WorkbenchInfo& bench)
 {
-    if (!description) return;
+    const auto& observed = bench.observedSlots.back();
+    if (!observed.item) return;
     const bool bush = bench.kind == WorkbenchKind::GrowthTable;
-    std::string id = ReadIdentifiedId(description);
+    const auto& id = observed.item->id;
     const bool growing = id.starts_with(bush ? "bush_growing_" : "soft_crystal_");
     const bool ready = id.starts_with(bush ? "bush_mature_" : "hard_crystal_");
     if (!growing && !ready) return;
     PlantProgress plant;
     RobRunMemory::ReadBytes(entry.key + rr::IdentifiedBase::Index, &plant.slot, sizeof(plant.slot));
-    plant.slotKey = bench.observedSlots.back().key;
-    plant.id = std::move(id);
+    plant.slotKey = observed.key;
+    plant.id = id;
     plant.ready = ready;
+    plant.rarity = observed.item->rarity;
     if (growing) {
         ++bench.processingCount;
         plant.target = ReadPlantTarget(plant.id, bush);
@@ -2782,7 +2784,7 @@ static void ReadWorkbenchContents(std::uintptr_t model, WorkbenchInfo& workbench
             workbench.contentsAvailable = false;
             continue;
         }
-        if (!reactor) ReadPlantProgress(entry, description, cargoData, workbench);
+        if (!reactor) ReadPlantProgress(entry, cargoData, workbench);
     }
     AggregateCargo(workbench.observedSlots, workbench.cargo);
     std::stable_sort(workbench.plants.begin(), workbench.plants.end(),

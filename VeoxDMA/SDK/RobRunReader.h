@@ -122,7 +122,7 @@ struct LootLabel {
 };
 
 struct LootPreview {
-    static constexpr std::uint64_t MaxAgeMs = 250;
+    static constexpr std::uint64_t MaxAgeMs = 500;
 
     std::uint64_t sessionGeneration = 0;
     std::uint64_t stampMs = 0;

@@ -932,8 +932,7 @@ void DrawHouseDetailsContent(const RobRunWorld::PlotInfo& plot,
 			line(garage);
 		if (room.moneyTable) {
 			const auto& table = *room.moneyTable;
-			line("Money Table  |  " + HouseInfo::MoneyStatus(table,
-				plot.lastSeen && table.timerObservedAtMs ? table.timerObservedAtMs : now));
+			line("Money Table  |  " + HouseInfo::MoneyStatus(table, now));
 			line(HouseInfo::MoneyAmounts(table));
 			line(HouseInfo::CounterSummary(table));
 		}

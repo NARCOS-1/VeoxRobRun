@@ -319,7 +319,8 @@ constexpr SearchEntry kSearchIndex[] = {
 	// Aim -> Targets & Recoil
 	{ "Visible Bones Only", 0, 1 }, { "Ignore Teammates", 0, 1 }, { "Skip Knocked Players", 0, 1 },
 	{ "Skip Police targets", 0, 1 }, { "Skip Criminal targets", 0, 1 }, { "Skip Civilian targets", 0, 1 },
-	{ "Show FOV Circle", 0, 1 }, { "Aim Debug HUD", 0, 1 },
+	{ "Show FOV Circle", 0, 1 }, { "FOV Circle Thickness", 0, 1 }, { "FOV Circle Color", 0, 1 },
+	{ "Aim Debug HUD", 0, 1 },
 	{ "No Recoil", 0, 1 }, { "No Spread", 0, 1 }, { "Dynamic Recoil Curve", 0, 1 }, { "Curve Strength", 0, 1 },
 	// Aim -> Triggerbot
 	{ "Enable Triggerbot", 0, 2 }, { "Trigger Key", 0, 2 }, { "Trigger Bone", 0, 2 },
@@ -1960,6 +1961,9 @@ void DrawAimTargetsRecoil()
 		ImGui::Dummy(ImVec2(0.f, kCardGap - 7.f));
 		BeginCard("Aim Visuals", IconKind::Visuals, kCardW);
 		ToggleRow("Show FOV Circle", &ConfigInstance.Aim.ShowFov);
+		SliderFloatRow("FOV Circle Thickness", &ConfigInstance.Aim.FovCircleThicknessPx,
+			AimConfig::MinFovCircleThicknessPx, AimConfig::MaxFovCircleThicknessPx, " px");
+		ColorRow("FOV Circle Color", ConfigInstance.Aim.FovCircleColour);
 		ToggleRow("Aim Debug HUD", &ConfigInstance.Aim.ShowDebug);
 		EndCard();
 	}
@@ -2332,6 +2336,7 @@ void DrawVisualsEsp()
 	{
 		BeginCard("Player ESP", IconKind::Visuals, kCardW, 0.f, false, nullptr, true);
 		ToggleRow("Enable Player ESP", &ConfigInstance.Player.EspEnabled);
+		SliderIntRow("Font Size##plr", &ConfigInstance.Player.FontSize, 1, 24, " px");
 		ToggleRow("Hidden Player ESP", &ConfigInstance.Player.HiddenPlayerEsp);
 		ColorToggleRow("Box ESP", &ConfigInstance.Player.BoxEsp, ConfigInstance.Player.BoxColour);
 		ColorToggleRow("Distance", &ConfigInstance.Player.Distance, ConfigInstance.Player.DistanceColour);
@@ -2463,7 +2468,6 @@ void DrawVisualsEsp()
 		ColorToggleRow("Weapon Name", &ConfigInstance.Player.WeaponEsp, ConfigInstance.Player.WeaponColour);
 		ToggleRow("Weapon Sprite", &ConfigInstance.Player.WeaponSprite);
 		SliderIntRow("Max Distance##plr", &ConfigInstance.Player.MaxDistance, 0, 1500, " m");
-		SliderIntRow("Font Size##plr", &ConfigInstance.Player.FontSize, 1, 24, " px");
 		EndCard();
 
 		ImGui::Dummy(ImVec2(0.f, kCardGap - 7.f));

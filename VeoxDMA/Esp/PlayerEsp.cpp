@@ -550,9 +550,10 @@ static void DrawOffscreenArrow(ImDrawList* dl, int screenW, int screenH,
 
 	char distBuf[16];
 	std::snprintf(distBuf, sizeof(distBuf), "%.0fm", distMeters);
-	ImVec2 txtSz = font ? font->CalcTextSizeA(fontSize - 2.f, FLT_MAX, 0.f, distBuf) : ImGui::CalcTextSize(distBuf);
+	const float distanceFontSize = std::max(1.f, fontSize - 2.f);
+	ImVec2 txtSz = font ? font->CalcTextSizeA(distanceFontSize, FLT_MAX, 0.f, distBuf) : ImGui::CalcTextSize(distBuf);
 	ImVec2 txtPos(arrowPos.x - txtSz.x * 0.5f, arrowPos.y + (std::sin(angle) >= 0.f ? 8.f : -8.f - txtSz.y));
-	Esp::DrawOutlinedText(dl, txtPos, color, font, fontSize - 2.f, distBuf);
+	Esp::DrawOutlinedText(dl, txtPos, color, font, distanceFontSize, distBuf);
 }
 
 void DrawPlayers()

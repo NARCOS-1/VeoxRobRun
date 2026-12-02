@@ -562,7 +562,7 @@ json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 					{ "position", table.hasPosition ? json::array({table.position.x, table.position.y, table.position.z}) : json(nullptr) },
 					{ "amounts", HouseInfo::MoneyAmounts(table) }, { "counters", HouseInfo::CounterSummary(table) },
 					{ "status", table.readyAtMs ? "" : HouseInfo::MoneyStatus(table, 0) }, { "readyAtMs", table.readyAtMs },
-					{ "timerObservedAtMs", plot.lastSeen ? table.timerObservedAtMs : 0 }
+					{ "timerObservedAtMs", table.timerLastSeen ? table.timerObservedAtMs : 0 }
 				};
 			}
 			buildings.push_back({

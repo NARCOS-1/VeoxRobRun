@@ -2995,18 +2995,17 @@ static std::uintptr_t HouseStaticObject(const char* className, std::uintptr_t cl
 
 static bool ReadMoneyRules(MoneyRules& rules)
 {
-    // The current shipped build's two static references, checked by class
-    // identity before using their values. All durations and rates are live.
     const auto presets = HouseStaticObject("EnvironmentPresetsDescription", rr::TypeInfo::EnvironmentPresets);
-    const auto gameModels = HouseStaticObject("GameModels", rr::TypeInfo::GameModels);
-    if (!presets || !gameModels) return false;
+    const auto references = HouseStaticObject("GameModels", rr::TypeInfo::GameModels);
+    if (!presets || !Il2Cpp::IsClass(references, "References")) return false;
     std::uintptr_t environment = 0, preset = 0, config = 0, bonuses = 0;
     if (!ReadHouseReference(presets, "_currentPreset", environment) ||
         !ReadHouseReference(environment, "<MoneyWorkbenchLaundering>k__BackingField", preset) ||
         !ReadHouseInt(preset, "<DirtyCashPerPeriodBase>k__BackingField", rules.base) ||
         !ReadHouseTimestamp(preset, "<Period>k__BackingField", rules.period) ||
         rules.base <= 0 || rules.period <= 0 || rules.period > 60 * 60 * 1000 ||
-        !ReadPlotReference(gameModels, 0x728, config) || !Il2Cpp::IsClass(config, "MoneyWorkbenchBonusConfig") ||
+        !ReadHouseReference(references, "<MoneyWorkbenchBonusConfig>k__BackingField", config) ||
+        !Il2Cpp::IsClass(config, "MoneyWorkbenchBonusConfig") ||
         !ReadHouseInt(config, "<BrokenCablePenaltyPercent>k__BackingField", rules.cablePenalty) ||
         rules.cablePenalty < 0 || rules.cablePenalty > 100 ||
         !ReadHouseReference(config, "<BonusPerAmount>k__BackingField", bonuses) || !bonuses)
@@ -3029,7 +3028,7 @@ static bool ReadMoneyRules(MoneyRules& rules)
         previous = amount;
     }
     std::uintptr_t vipConfig = 0;
-    rules.vipBonusAvailable = ReadPlotReference(gameModels, 0xA88, vipConfig) &&
+    rules.vipBonusAvailable = ReadHouseReference(references, "<VipConfig>k__BackingField", vipConfig) &&
         Il2Cpp::IsClass(vipConfig, "VipConfig") &&
         ReadHouseInt(vipConfig, "<LaunderingSpeedBonusPercent>k__BackingField", rules.vipBonus) &&
         rules.vipBonus >= 0 && rules.vipBonus <= 10000;
@@ -3080,12 +3079,13 @@ static std::uint64_t ReadMoneyDeadline(const MoneyRules& rules, std::uintptr_t p
     float clanModifier = 0.f;
     std::int64_t vipEnd = 0;
     if (!ReadHouseReference(plot, "<ClanBonus>k__BackingField", clan) ||
-        !ReadHouseReference(clan, "_data", clanData) ||
-        !ReadModelFloat(clanData, Il2Cpp::ClassOf(clanData),
-            "<LaunderingDirtyCashPerPeriodModifier>k__BackingField", clanModifier) ||
-        !std::isfinite(clanModifier) || std::abs(clanModifier) > 10.f ||
         !ReadHouseReference(plot, "<Vip>k__BackingField", vip) ||
-        !ReadHouseTimestamp(vip, "_endTs", vipEnd))
+        (clan && !ReadHouseReference(clan, "_data", clanData)) ||
+        (vip && !ReadHouseTimestamp(vip, "_endTs", vipEnd)))
+        return 0;
+    if (clanData && (!ReadModelFloat(clanData, Il2Cpp::ClassOf(clanData),
+            "<LaunderingDirtyCashPerPeriodModifier>k__BackingField", clanModifier) ||
+        !std::isfinite(clanModifier) || std::abs(clanModifier) > 10.f))
         return 0;
     const int modifier = static_cast<int>(std::nearbyint((counterModifier + clanModifier) * 100.f)) -
         (cableBroken ? rules.cablePenalty : 0);
@@ -3442,8 +3442,11 @@ static bool RememberBuilding(BuildingInfo& live, const BuildingInfo& previous)
                 table.activityAvailable = true;
                 table.active = old.active;
             }
-            table.readyAtMs = old.readyAtMs;
-            table.timerObservedAtMs = old.timerObservedAtMs;
+            if (!table.activityAvailable || table.active) {
+                table.readyAtMs = old.readyAtMs;
+                table.timerObservedAtMs = old.timerObservedAtMs;
+                table.timerLastSeen = true;
+            }
             restored = true;
         }
         if (!table.countersAvailable && old.countersAvailable) {
@@ -3502,7 +3505,11 @@ static bool RememberBuilding(BuildingInfo& live, const BuildingInfo& previous)
 
 void PlotState::Remember(const PlotState& live, std::uint64_t nowMs)
 {
-    for (auto& plot : plots) plot.lastSeen = true;
+    for (auto& plot : plots) {
+        plot.lastSeen = true;
+        if (plot.mainBuilding.moneyTable)
+            plot.mainBuilding.moneyTable->timerLastSeen = true;
+    }
     for (const auto& current : live.plots) {
         if (!current.workbenchesScanned) continue;
         const auto found = std::find_if(plots.begin(), plots.end(),

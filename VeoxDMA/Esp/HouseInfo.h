@@ -150,7 +150,8 @@ inline std::string MoneyStatus(const RobRunWorld::MoneyTableInfo& table, std::ui
 {
 	if (table.dirty == 0) return "No dirty cash";
 	if (table.dirty > 0 && table.activityAvailable && !table.active) return "Paused";
-	const auto duration = Duration(table.readyAtMs, now);
+	const auto timerClock = table.timerLastSeen && table.timerObservedAtMs ? table.timerObservedAtMs : now;
+	const auto duration = Duration(table.readyAtMs, timerClock);
 	if (!duration.empty()) return "ETA " + duration;
 	return table.readyAtMs ? "Finishing" : "ETA unavailable";
 }

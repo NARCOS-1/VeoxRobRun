@@ -490,7 +490,7 @@ std::string FindLocalWeaponName(const RobRunReader::Snapshot& snap)
 EffectiveSettings ResolveEffectiveSettings(const AimConfig& cfg, const RobRunReader::Snapshot* snap)
 {
     EffectiveSettings eff{};
-    eff.targetBone = std::clamp(cfg.TargetBone, 0, 4);
+    eff.targetBone = std::clamp(cfg.TargetBone, 0, 6);
     eff.fov = std::clamp(cfg.Fov, 5, 180);
     eff.smoothness = std::clamp(cfg.Smoothness, 1, 100);
     eff.smoothAlgorithm = std::clamp(cfg.SmoothAlgorithm, 0, 3);
@@ -511,7 +511,7 @@ EffectiveSettings ResolveEffectiveSettings(const AimConfig& cfg, const RobRunRea
         const WeaponProfile& p = cfg.WeaponProfiles[static_cast<std::size_t>(eff.weaponClass)];
         if (p.Enabled) {
             eff.profileOverrideActive = true;
-            if (p.TargetBone >= 0 && p.TargetBone <= 4)
+            if (p.TargetBone >= 0 && p.TargetBone <= 6)
                 eff.targetBone = p.TargetBone;
             if (p.FovOverride >= 5 && p.FovOverride <= 180)
                 eff.fov = p.FovOverride;
@@ -2452,11 +2452,13 @@ void Tick()
         ? freshCamera.verticalFov
         : (snapshot->camera.valid ? snapshot->camera.verticalFov : 60.f);
     const float configuredRadius = ConeRadiusPixels(viewProjection, fovDeg, verticalFov, dispY);
-    const bool selectSampledBone = headOverride || cfg.NearestBone;
+    const bool autoAllBones = !headOverride && !cfg.NearestBone && eff.targetBone == 6;
+    const bool selectSampledBone = headOverride || cfg.NearestBone || autoAllBones;
     const bool dynamicFov = cfg.DynamicFov;
     const float minRadius = dynamicFov
         ? ConeRadiusPixels(viewProjection, static_cast<float>(cfg.MinDynamicFov), verticalFov, dispY) : 0.f;
-    const auto boneMask = headOverride ? 1u : cfg.NearestBoneMask; // Head is the first bone.
+    const auto boneMask = headOverride ? 1u
+        : (cfg.NearestBone ? cfg.NearestBoneMask : Skeleton::kAllAimBones); // Head is the first bone.
     const int boneDelay = std::clamp(cfg.BoneSwitchDelay, 0, 1000);
 
     struct Candidate {
@@ -2577,9 +2579,41 @@ void Tick()
                     closestDistance = distance;
                 }
             }
-            if (closest < 0) { noteRejected(ent, headOverride ? "no eligible head" : "no eligible bone"); continue; }
-            activeBone = headOverride ? closest : bone.Select(closest, activeEligible, nowMs);
-            point = points.*Skeleton::kAimBones[activeBone].point;
+            if (closest < 0) {
+                if (autoAllBones && available == 0) {
+                    // Rig not sampled yet: fall back to synthetic torso + feet points so
+                    // Auto Bone still locks onto whichever vertical region is nearest crosshair.
+                    const Vector3 fallbackPoints[] = {
+                        BonePoint(ent, 0),
+                        BonePoint(ent, 1),
+                        BonePoint(ent, 2),
+                        BonePoint(ent, 3),
+                        Vector3(ent.position.x, ent.position.y + 0.10f, ent.position.z)
+                    };
+                    bool fbFound = false;
+                    float fbBestDist = std::numeric_limits<float>::infinity();
+                    for (const auto& fb : fallbackPoints) {
+                        Vector2 projected{};
+                        if (!RobRunReader::ProjectWorld(viewProjection, fb, width, height, projected)) continue;
+                        const float dist = std::hypot(projected.x - centerX, projected.y - centerY);
+                        if (!canKeepOutsideFov && dist > targetRadius) continue;
+                        if (cfg.VisibleBonesOnly && bvhLoaded &&
+                            RobRunReader::IsCameraOccluded(fb, 0.20f, true, ent.inVehicle, ent.vehicleId)) continue;
+                        if (dist < fbBestDist) {
+                            fbBestDist = dist;
+                            point = fb;
+                            fbFound = true;
+                        }
+                    }
+                    if (!fbFound) { noteRejected(ent, "no eligible bone"); continue; }
+                } else {
+                    noteRejected(ent, headOverride ? "no eligible head" : "no eligible bone");
+                    continue;
+                }
+            } else {
+                activeBone = headOverride ? closest : bone.Select(closest, activeEligible, nowMs);
+                point = points.*Skeleton::kAimBones[activeBone].point;
+            }
         } else if (activeBone == 4) {
             // Closest bone to crosshair among Head, Neck, Chest, Pelvis
             bool bestBoneFound = false;

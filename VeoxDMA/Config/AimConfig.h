@@ -12,7 +12,7 @@
 struct WeaponProfile
 {
 	bool Enabled = false;
-	int TargetBone = -1;              // -1 = Inherit, 0 = Head, 1 = Neck, 2 = Chest, 3 = Pelvis, 4 = Closest
+	int TargetBone = -1;              // -1 = Inherit, 0 = Head, 1 = Neck, 2 = Chest, 3 = Pelvis, 4 = Closest, 5 = Head & Body, 6 = Auto
 	int FovOverride = 0;              // 0 = Inherit global FOV, else 5..180 deg
 	int SmoothnessOverride = 0;       // 0 = Inherit, else 1..100
 	int SmoothAlgorithmOverride = -1; // -1 = Inherit, 0 = EMA, 1 = Linear, 2 = Bezier, 3 = ABCurves
@@ -86,7 +86,7 @@ public:
 
 	bool Enabled = false;
 	int AimType = 0;        // 0 = Memory Aim, 1 = Hardware Aim
-	int TargetBone = 0;     // 0 = Head, 1 = Neck, 2 = Chest, 3 = Pelvis, 4 = Closest, 5 = Head & Body (Random)
+	int TargetBone = 0;     // 0 = Head, 1 = Neck, 2 = Chest, 3 = Pelvis, 4 = Closest, 5 = Head & Body (Random), 6 = Auto (All Bones)
 	bool NearestBone = false;
 	std::uint32_t NearestBoneMask = Skeleton::kDefaultAimBones;
 	int BoneSwitchDelay = 100; // ms the next bone must stay closest

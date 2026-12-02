@@ -1861,7 +1861,7 @@ void HotkeyRow(const char* label, int& binding, int options, bool overlayCommand
 void DrawAimGeneral()
 {
 	static const char* aimTypes[] = { "Memory Aim", "Hardware Aim" };
-	static const char* kBones[] = { "Head", "Neck", "Chest", "Pelvis", "Closest", "Head & Body" };
+	static const char* kBones[] = { "Head", "Neck", "Chest", "Pelvis", "Closest", "Head & Body", "Auto" };
 	static const char* priorities[] = { "Crosshair FOV", "3D Distance", "Lowest Health" };
 	static const char* kSmoothAlgos[] = { "EMA", "Linear", "Bezier", "ABCurves" };
 
@@ -1877,7 +1877,9 @@ void DrawAimGeneral()
 			SliderIntRow("Bone Switch Delay", &ConfigInstance.Aim.BoneSwitchDelay, 0, 1000, " ms");
 		} else {
 			ComboRow("Target Bone", &ConfigInstance.Aim.TargetBone, kBones, IM_ARRAYSIZE(kBones));
-			if (ConfigInstance.Aim.TargetBone != 4 && ConfigInstance.Aim.TargetBone != 5)
+			if (ConfigInstance.Aim.TargetBone == 6)
+				SliderIntRow("Bone Switch Delay", &ConfigInstance.Aim.BoneSwitchDelay, 0, 1000, " ms");
+			else if (ConfigInstance.Aim.TargetBone != 4 && ConfigInstance.Aim.TargetBone != 5)
 				ToggleRow("Dynamic Bone Fallback", &ConfigInstance.Aim.DynamicBoneFallback);
 		}
 		ComboRow("Target Priority", &ConfigInstance.Aim.TargetPriority, priorities, IM_ARRAYSIZE(priorities));
@@ -2060,8 +2062,8 @@ void DrawAimTriggerbot()
 		ToggleRow("Override Active", &wp.Enabled);
 		if (wp.Enabled)
 		{
-			static const char* kProfileBones[] = { "Inherit", "Head", "Neck", "Chest", "Pelvis", "Closest" };
-			int boneUi = std::clamp(wp.TargetBone + 1, 0, 5);
+			static const char* kProfileBones[] = { "Inherit", "Head", "Neck", "Chest", "Pelvis", "Closest", "Head & Body", "Auto" };
+			int boneUi = std::clamp(wp.TargetBone + 1, 0, 7);
 			if (ComboRow("Profile Bone", &boneUi, kProfileBones, IM_ARRAYSIZE(kProfileBones)))
 				wp.TargetBone = boneUi - 1;
 

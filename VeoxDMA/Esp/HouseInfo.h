@@ -3,7 +3,9 @@
 #include "RobRunReader.h"
 #include <array>
 #include <map>
+#include <optional>
 #include <string_view>
+#include <utility>
 
 namespace HouseInfo {
 
@@ -19,29 +21,49 @@ inline const char* WorkbenchName(RobRunWorld::WorkbenchKind kind)
 	return "Workbench";
 }
 
-inline std::string WorkbenchCargoLabel(const RobRunWorld::WorkbenchCargo& item, const LootFilterConfig& filter)
-{
-	const auto* def = filter.FindItemForEntity(RobRunWorld::Kind::Cargo, item.id);
-	const bool known = def && (item.id == def->id || item.id == def->labelMatch);
-	std::string label = std::to_string(item.count) + "x " + (known ? def->displayName : item.id);
-	const bool numberedVariant = item.id.starts_with("bush_growing_") ||
-		item.id.starts_with("bush_mature_") || item.id.starts_with("soft_crystal_") ||
-		item.id.starts_with("hard_crystal_");
-	if (known && numberedVariant && item.id.back() >= '1' && item.id.back() <= '3') {
-		label += " (Variant ";
-		label += item.id.back();
-		label += ')';
-	}
+struct ItemLine {
+	std::string text;
+	std::optional<LootFilter::Rarity> rarity;
+};
 
-	static constexpr const char* rarityNames[] = {
-		"", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Exotic"
+inline std::string CargoName(const std::string& id, const LootFilterConfig& filter)
+{
+	const auto* def = filter.FindItemForEntity(RobRunWorld::Kind::Cargo, id);
+	return def && (id == def->id || id == def->labelMatch) ? def->displayName : id;
+}
+
+inline void AppendCargoLevel(std::string& text, std::string_view id)
+{
+	static constexpr std::string_view alcoholGrade = "cargo_alcohol_grade_";
+	static constexpr std::string_view prefixes[] = {
+		"bush_growing_", "bush_mature_", "soft_crystal_", "hard_crystal_", alcoholGrade
 	};
-	if (item.rarity > 0 && item.rarity < (int)std::size(rarityNames)) {
-		label += " [";
-		label += rarityNames[item.rarity];
-		label += ']';
+	for (const auto prefix : prefixes) {
+		if (id.size() == prefix.size() + 1 && id.starts_with(prefix) &&
+			id.back() >= '1' && id.back() <= '3') {
+			text += prefix == alcoholGrade ? " (Grade " : " (Level ";
+			text += id.back();
+			text += ')';
+			return;
+		}
 	}
-	return label;
+}
+
+inline ItemLine WithRarity(std::string text, int gameRarity)
+{
+	const auto rarity = LootRarityFromGame(gameRarity, LootFilter::Rarity::COUNT);
+	if (rarity == LootFilter::Rarity::COUNT) return {std::move(text), std::nullopt};
+	text += " [";
+	text += LootFilter::RarityNames[static_cast<std::size_t>(rarity)];
+	text += ']';
+	return {std::move(text), rarity};
+}
+
+inline ItemLine WorkbenchCargoLine(const RobRunWorld::WorkbenchCargo& item, const LootFilterConfig& filter)
+{
+	std::string text = std::to_string(item.count) + "x " + CargoName(item.id, filter);
+	AppendCargoLevel(text, item.id);
+	return WithRarity(std::move(text), item.rarity);
 }
 
 inline std::string Duration(std::uint64_t deadline, std::uint64_t now)
@@ -168,26 +190,17 @@ inline std::string WorkbenchProgress(const RobRunWorld::WorkbenchInfo& bench, st
 	return duration.empty() ? std::string{} : "Next output in " + duration;
 }
 
-inline std::string PlantLine(const RobRunWorld::PlantProgress& plant, const LootFilterConfig& filter,
+inline ItemLine PlantLine(const RobRunWorld::PlantProgress& plant, const LootFilterConfig& filter,
 	bool showLevel = false)
 {
 	std::string label = plant.slot >= 0 ? "Slot " + std::to_string(plant.slot + 1) + " - " : std::string{};
-	const auto* item = filter.FindItemForEntity(RobRunWorld::Kind::Cargo, plant.id);
-	label += item && (plant.id == item->id || plant.id == item->labelMatch) ? item->displayName : plant.id;
-	constexpr std::string_view growing = "bush_growing_";
-	constexpr std::string_view mature = "bush_mature_";
-	if (showLevel && ((plant.id.starts_with(growing) && plant.id.size() == growing.size() + 1) ||
-		(plant.id.starts_with(mature) && plant.id.size() == mature.size() + 1)) &&
-		plant.id.back() >= '1' && plant.id.back() <= '3') {
-		label += " (Level ";
-		label += plant.id.back();
-		label += ')';
-	}
-	label += " - ";
-	if (plant.ready) return label + "Ready";
-	if (plant.points >= 0 && plant.target > 0)
-		return label + "Growing " + std::to_string(100LL * plant.points / plant.target) + "%";
-	return label + "Growing";
+	label += CargoName(plant.id, filter);
+	if (showLevel) AppendCargoLevel(label, plant.id);
+	auto line = WithRarity(std::move(label), plant.rarity);
+	line.text += plant.ready ? " - Ready" : " - Growing";
+	if (!plant.ready && plant.points >= 0 && plant.target > 0)
+		line.text += " " + std::to_string(100LL * plant.points / plant.target) + "%";
+	return line;
 }
 
 inline std::string LastSeenLabel(const RobRunWorld::PlotInfo& plot, std::uint64_t now)

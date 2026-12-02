@@ -119,7 +119,7 @@ void WriteBuilding(std::ostream& out, const RobRunWorld::BuildingInfo& building,
     out << "  " << label << '\n';
     const auto writeCargo = [&](const std::vector<RobRunWorld::WorkbenchCargo>& items, bool available) {
         for (const auto& item : items)
-            out << "      " << HouseInfo::WorkbenchCargoLabel(item, catalog) << '\n';
+            out << "      " << HouseInfo::WorkbenchCargoLine(item, catalog).text << '\n';
         if (!available)
             out << (items.empty() ? "      Contents unavailable\n" : "      Some contents unavailable\n");
         else if (items.empty())
@@ -144,8 +144,9 @@ void WriteBuilding(std::ostream& out, const RobRunWorld::BuildingInfo& building,
         if (!progress.empty()) out << "      " << progress << '\n';
         if (bench.processingCount > 0) out << "      " << bench.processingCount << " in progress\n";
         if (bench.outputsLeft >= 0) out << "      " << bench.outputsLeft << " outputs remaining\n";
+        const bool showLevel = showPlantLevels || bench.kind == RobRunWorld::WorkbenchKind::LabFreezer;
         for (const auto& plant : bench.plants)
-            out << "      " << HouseInfo::PlantLine(plant, catalog, showPlantLevels) << '\n';
+            out << "      " << HouseInfo::PlantLine(plant, catalog, showLevel).text << '\n';
         if (!bench.cargo.empty() || !bench.contentsAvailable || !bench.processingCount)
             writeCargo(bench.cargo, bench.contentsAvailable);
     }

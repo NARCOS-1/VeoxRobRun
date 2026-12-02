@@ -173,6 +173,7 @@ struct PlantProgress {
     int points = -1;
     int target = 0;
     bool ready = false;
+    int rarity = 0;
 };
 
 struct WorkbenchInfo {

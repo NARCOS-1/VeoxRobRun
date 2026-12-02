@@ -508,6 +508,13 @@ struct StateFrame {
 
 using StreamFrameCache = std::atomic<std::shared_ptr<StateFrame>>;
 
+json HouseItemJson(const HouseInfo::ItemLine& line)
+{
+	if (!line.rarity) return line.text;
+	const auto rgb = LootFilter::RarityColors[static_cast<std::size_t>(*line.rarity)];
+	return { { "text", line.text }, { "color", RgbHex((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF) } };
+}
+
 json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 {
 	json houses = json::array();
@@ -521,7 +528,7 @@ json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 			const auto cargoLabels = [&](const std::vector<RobRunWorld::WorkbenchCargo>& entries) {
 				json cargo = json::array();
 				for (const auto& item : entries)
-					cargo.push_back(HouseInfo::WorkbenchCargoLabel(item, filter));
+					cargo.push_back(HouseItemJson(HouseInfo::WorkbenchCargoLine(item, filter)));
 				return cargo;
 			};
 			json benches = json::array();
@@ -529,9 +536,10 @@ json BuildHousePlots(const RobRunReader::Snapshot& snapshot)
 				json plants = json::array();
 				json plantsWithLevels = json::array();
 				for (const auto& plant : bench.plants) {
-					plants.push_back(HouseInfo::PlantLine(plant, filter));
+					plants.push_back(HouseItemJson(HouseInfo::PlantLine(plant, filter,
+						bench.kind == RobRunWorld::WorkbenchKind::LabFreezer)));
 					if (bench.kind == RobRunWorld::WorkbenchKind::GrowthTable)
-						plantsWithLevels.push_back(HouseInfo::PlantLine(plant, filter, true));
+						plantsWithLevels.push_back(HouseItemJson(HouseInfo::PlantLine(plant, filter, true)));
 				}
 				benches.push_back({
 					{ "id", bench.entityId },

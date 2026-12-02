@@ -289,7 +289,7 @@ BuildFingerprint VerifyFingerprint(std::uintptr_t gameAssemblyBase)
         std::uint32_t sizeOfImage;
     };
     constexpr PeFingerprint supportedBuilds[] = {
-        { rr::kPeTimestamp, rr::kPeSizeOfImage }, // Build 27059819
+        { rr::kPeTimestamp, rr::kPeSizeOfImage }, // Installed build observed 2026-12-02
         { 0x6B00114Du, 0x0904F000u },            // Build 26549963
     };
     for (const auto& build : supportedBuilds) {

@@ -348,6 +348,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Font Size (Player)", 1, 0, "Font Size" }, { "Looking At You", 1, 0 }, { "Looking Alert", 1, 0 },
 	{ "Spectator Alert", 1, 0 }, { "Show Role", 1, 0 }, { "Color-code by role", 1, 0 },
 	{ "Money & Value HUD", 1, 0 },
+	{ "Show Looty Bay Elapsed", 1, 0 }, { "Show Looty Bay Remaining", 1, 0 },
 	// Visuals -> Skeleton & VisCheck
 	{ "Draw Skeleton", 1, 1 }, { "Bone Thickness", 1, 1 }, { "Head Circle", 1, 1 },
 	{ "Per-bone skeleton visibility", 1, 1 },
@@ -467,6 +468,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Keep World ESP Visible", kBattleTab, 0 }, { "Keep House Info Visible", kBattleTab, 0 },
 	{ "Keep Minimap Visible", kBattleTab, 0 }, { "Keep Full Map Visible", kBattleTab, 0 },
 	{ "Keep Money & Value HUD Visible", kBattleTab, 0 }, { "Keep Vehicles Visible", kBattleTab, 0 },
+	{ "Keep Looty Bay Timer Visible", kBattleTab, 0 },
 	{ "Keep Dropped Bags Visible", kBattleTab, 0 }, { "Keep Gold Key Doors Visible", kBattleTab, 0 },
 	{ "Keep Purple Key Doors Visible", kBattleTab, 0 },
 	{ "Kill History", kBattleTab, 1 }, { "You killed", kBattleTab, 1 }, { "Killed you", kBattleTab, 1 },
@@ -2486,6 +2488,8 @@ void DrawVisualsEsp()
 		if (ConfigInstance.Player.ShowRole)
 			ToggleRow("Color-code by role", &ConfigInstance.Player.ExpRoleColors);
 		ToggleRow("Money & Value HUD", &ConfigInstance.Player.ExpMoneyHud);
+		ToggleRow("Show Looty Bay Elapsed", &ConfigInstance.Player.ShowLootyBayElapsed);
+		ToggleRow("Show Looty Bay Remaining", &ConfigInstance.Player.ShowLootyBayRemaining);
 		EndCard();
 	}
 	ImGui::EndGroup();
@@ -3576,6 +3580,7 @@ void DrawBattleMode()
 	ToggleRow("Keep Minimap Visible", &overlay.BattleModeKeepMinimap);
 	ToggleRow("Keep Full Map Visible", &overlay.BattleModeKeepFullMap);
 	ToggleRow("Keep Money & Value HUD Visible", &overlay.BattleModeKeepMoneyHud);
+	ToggleRow("Keep Looty Bay Timer Visible", &overlay.BattleModeKeepLootyBayTimer);
 	if (overlay.BattleModeKeepWorldEsp)
 		Note("World ESP is visible. Turn it off here to choose individual markers.");
 	ImGui::BeginDisabled(overlay.BattleModeKeepWorldEsp);

@@ -76,6 +76,7 @@ public:
 	bool BattleModeKeepMinimap = false;
 	bool BattleModeKeepFullMap = false;
 	bool BattleModeKeepMoneyHud = false;
+	bool BattleModeKeepLootyBayTimer = false;
 	bool BattleModeKeepVehicles = false;
 	bool BattleModeKeepDroppedBags = false;
 	bool BattleModeKeepGoldKeyDoors = false;
@@ -101,4 +102,5 @@ public:
 	WindowPlacement StatusPanelWindow;
 	WindowPlacement FullMapRoleCounterWindow;
 	WindowPlacement MinimapRoleCounterWindow;
+	WindowPlacement LootyBayTimerWindow;
 };

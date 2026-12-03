@@ -62,6 +62,8 @@ public:
 	// Compact overlay with coin/crypto balances and bag value, fed by the
 	// inventory worker.
 	bool ExpMoneyHud = true;
+	bool ShowLootyBayElapsed = true;
+	bool ShowLootyBayRemaining = true;
 	bool ShowFiring = true;
 	bool ShowReloading = true;
 	bool ShowArmor = true;

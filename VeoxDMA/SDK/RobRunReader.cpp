@@ -109,6 +109,7 @@ static std::uint64_t fullResolveStamp = 0;
 static std::string cachedLocationId;
 static std::mutex locationMutex;
 static std::uint64_t locationStamp = 0;
+static LootyBay::Tracker g_lootyBayTimer;
 // No value before the first map is resolved. Zero means the live root confirmed an exit.
 static std::optional<std::uintptr_t> houseMapBattle;
 
@@ -216,6 +217,7 @@ static bool CheckGameProcessAlive(bool force = false)
             std::printf("[Reader] ROB RUN.exe restarted/closed (pid %d -> %lu) — auto re-attaching...\n",
                 attachedPid, static_cast<unsigned long>(livePid));
             SetHouseMapBattle(0);
+            g_lootyBayTimer = {};
             RequestReattach();
         }
         return false;
@@ -1207,6 +1209,8 @@ static void PublishSnapshot()
     snapshot->lookDirDirect = cachedLookDirDirect;
     snapshot->playerRotationInput = cachedPlayerRotationInput;
     snapshot->battleEntities = cachedBattleEntities;
+    if (const auto* visit = g_lootyBayTimer.Current(snapshot->battleModel, snapshot->battleEntities))
+        snapshot->lootyBayVisit = *visit;
     snapshot->battleEntitiesUpdater = cachedUpdater;
     snapshot->failureCount = failureCount;
     snapshot->poseFailures = poseFailureCount;
@@ -1380,6 +1384,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     fallbackViewProjectionValid = false;
     { std::lock_guard<std::mutex> lk(locationMutex); cachedLocationId.clear(); }
     locationStamp = 0;
+    g_lootyBayTimer = {};
     houseMapBattle.reset();
 
     g_renderCameraModel.store(0, std::memory_order_relaxed);
@@ -3132,6 +3137,7 @@ static void RevalidateSession()
                     const auto verified = liveBattleModel > 0x10000 && IsClass(liveBattleModel, "BattleModel")
                         ? liveBattleModel : 0;
                     if (liveBattleModel <= 0x10000 || verified) SetHouseMapBattle(verified);
+                    if (liveBattleModel <= 0x10000) g_lootyBayTimer.Leave();
                     if (readerChanged) {
                         DLOG("ReaderRoot: BattleModel changed 0x%llx -> 0x%llx, refreshing DMA caches",
                              (unsigned long long)cachedBattleModel, (unsigned long long)liveBattleModel);
@@ -4615,6 +4621,33 @@ static HouseExport::Area ReadHouseExportArea(std::uintptr_t game, std::uintptr_t
     return area;
 }
 
+static void ReadLootyBayDeadline(std::uintptr_t battle)
+{
+    Il2Cpp::Field playerField{};
+    Il2Cpp::Field deadlineField{};
+    if (!Il2Cpp::FindField(Il2Cpp::ClassOf(battle), "<PlayerBattleModel>k__BackingField", playerField, false) ||
+        playerField.offset < 0x10) return;
+    const auto player = ReadPtrFresh(battle + playerField.offset);
+    const auto playerClass = Il2Cpp::ClassOf(player);
+    if (Il2Cpp::ClassNameOfClass(playerClass) != "PlayerBattleModel" ||
+        !Il2Cpp::FindField(playerClass, "<PersonalDisconnectTs>k__BackingField", deadlineField, false) ||
+        deadlineField.offset < 0x10) return;
+
+    std::int64_t deadline = 0;
+    if (!Il2Cpp::ReadPrimitiveInt64(ReadPtrFresh(player + deadlineField.offset), deadline) || !deadline)
+        return;
+    const auto clock = ReadPtrFresh(battle + rr::BattleModel::Time);
+    if (!Il2Cpp::IsClass(clock, "TimeModel")) return;
+    const auto serverNow = ReadPtrFresh(clock + rr::TimeModel::ServerNow);
+    if (!Il2Cpp::IsClass(serverNow, "SetNow")) return;
+    std::int64_t serverNowMs = 0;
+    const auto before = GetTickCount64();
+    if (!RobRunMemory::ReadBytesFresh(serverNow + rr::SetNow::Time, &serverNowMs, sizeof(serverNowMs)))
+        return;
+    const auto after = GetTickCount64();
+    g_lootyBayTimer.SyncDeadline(deadline, serverNowMs, before + (after - before) / 2);
+}
+
 static void UpdateInternal()
 {
     const std::uint64_t tPassStart = SteadyMicros();
@@ -4732,6 +4765,7 @@ static void UpdateInternal()
                 DLOG("ReaderRoot: BattleModel cleared on scene exit (gameModel=0x%llx)",
                      (unsigned long long)gameModel);
                 SetHouseMapBattle(0);
+                g_lootyBayTimer.Leave();
                 cachedBattleModel = 0;
                 cachedBattleEntities = 0;
                 cachedUpdater = 0;
@@ -4749,6 +4783,8 @@ static void UpdateInternal()
             pendingBattle = 0;
             pendingBattleHits = 0;
             emptyBattleHits = 0;
+            if (readMapRoot && gameModel > 0x10000 && freshBattle <= 0x10000 && !cachedBattleModel)
+                g_lootyBayTimer.Leave();
             if (readMapRoot && freshBattle > 0x10000 && houseMapBattle != freshBattle &&
                 IsClass(freshBattle, "BattleModel")) SetHouseMapBattle(freshBattle);
         }
@@ -4864,8 +4900,12 @@ static void UpdateInternal()
                     id = RobRunMemory::WideToUtf8(wide);
             }
             const std::string_view map = id ? std::string_view(*id) : std::string_view{};
-            HouseExport::SetScanSource(battle, cachedBattleEntities, map,
-                ReadHouseExportArea(cachedGame, battle, cachedBattleEntities, map));
+            const auto battleEntities = cachedBattleEntities.load(std::memory_order_relaxed);
+            auto area = ReadHouseExportArea(cachedGame, battle, battleEntities, map);
+            g_lootyBayTimer.Observe(LootyBay::ClassifyLocation(area.id, map), battle, battleEntities, locNow);
+            HouseExport::SetScanSource(battle, battleEntities, map, std::move(area));
+            if (g_lootyBayTimer.Current(battle, battleEntities))
+                ReadLootyBayDeadline(battle);
             if (id) {
                 bool mapChanged = false;
                 {

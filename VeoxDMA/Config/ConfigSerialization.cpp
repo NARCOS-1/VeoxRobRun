@@ -202,6 +202,8 @@ json SerializePlayer(const PlayerConfig& c)
 	s[LIT("ShowRole")] = c.ShowRole;
 	s[LIT("ExpRoleColors")] = c.ExpRoleColors;
 	s[LIT("ExpMoneyHud")] = c.ExpMoneyHud;
+	s[LIT("ShowLootyBayElapsed")] = c.ShowLootyBayElapsed;
+	s[LIT("ShowLootyBayRemaining")] = c.ShowLootyBayRemaining;
 	s[LIT("ShowFiring")] = c.ShowFiring;
 	s[LIT("ShowReloading")] = c.ShowReloading;
 	s[LIT("ShowArmor")] = c.ShowArmor;
@@ -336,6 +338,8 @@ void DeserializePlayer(PlayerConfig& c, const json& j)
 	c.ShowRole = s.value(LIT("ShowRole"), c.ShowRole);
 	c.ExpRoleColors = s.value(LIT("ExpRoleColors"), c.ExpRoleColors);
 	c.ExpMoneyHud = s.value(LIT("ExpMoneyHud"), c.ExpMoneyHud);
+	c.ShowLootyBayElapsed = s.value(LIT("ShowLootyBayElapsed"), true);
+	c.ShowLootyBayRemaining = s.value(LIT("ShowLootyBayRemaining"), true);
 	c.ShowFiring = s.value(LIT("ShowFiring"), c.ShowFiring);
 	c.ShowReloading = s.value(LIT("ShowReloading"), c.ShowReloading);
 	c.ShowArmor = s.value(LIT("ShowArmor"), c.ShowArmor);
@@ -451,6 +455,7 @@ json SerializeOverlay(const OverlayConfig& c)
 	s[LIT("BattleModeKeepMinimap")] = c.BattleModeKeepMinimap;
 	s[LIT("BattleModeKeepFullMap")] = c.BattleModeKeepFullMap;
 	s[LIT("BattleModeKeepMoneyHud")] = c.BattleModeKeepMoneyHud;
+	s[LIT("BattleModeKeepLootyBayTimer")] = c.BattleModeKeepLootyBayTimer;
 	s[LIT("BattleModeKeepVehicles")] = c.BattleModeKeepVehicles;
 	s[LIT("BattleModeKeepDroppedBags")] = c.BattleModeKeepDroppedBags;
 	s[LIT("BattleModeKeepGoldKeyDoors")] = c.BattleModeKeepGoldKeyDoors;
@@ -473,6 +478,7 @@ json SerializeOverlay(const OverlayConfig& c)
 	s[LIT("StatusPanelWindow")] = SerializeWindowPlacement(c.StatusPanelWindow);
 	s[LIT("FullMapRoleCounterWindow")] = SerializeWindowPlacement(c.FullMapRoleCounterWindow);
 	s[LIT("MinimapRoleCounterWindow")] = SerializeWindowPlacement(c.MinimapRoleCounterWindow);
+	s[LIT("LootyBayTimerWindow")] = SerializeWindowPlacement(c.LootyBayTimerWindow);
 	WriteColour(s, LIT("BackgroundColour"), c.BackgroundColour);
 	WriteColour(s, LIT("AccentColour"), c.AccentColour);
 	return j;
@@ -491,6 +497,10 @@ void DeserializeOverlay(OverlayConfig& c, const json& j)
 	c.BattleModeKeepMinimap = s.value(LIT("BattleModeKeepMinimap"), false);
 	c.BattleModeKeepFullMap = s.value(LIT("BattleModeKeepFullMap"), false);
 	c.BattleModeKeepMoneyHud = s.value(LIT("BattleModeKeepMoneyHud"), false);
+	c.BattleModeKeepLootyBayTimer = s.value(LIT("BattleModeKeepLootyBayTimer"), false);
+	c.LootyBayTimerWindow = {};
+	if (s.contains(LIT("LootyBayTimerWindow")))
+		DeserializeWindowPlacement(c.LootyBayTimerWindow, s[LIT("LootyBayTimerWindow")]);
 	c.BattleModeKeepVehicles = s.value(LIT("BattleModeKeepVehicles"), false);
 	c.BattleModeKeepDroppedBags = s.value(LIT("BattleModeKeepDroppedBags"), false);
 	c.BattleModeKeepGoldKeyDoors = s.value(LIT("BattleModeKeepGoldKeyDoors"), false);

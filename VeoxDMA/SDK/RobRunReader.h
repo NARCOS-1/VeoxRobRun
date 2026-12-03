@@ -9,6 +9,7 @@
 #include "RobRunCamera.h"
 #include "Inventory.h"
 #include "WorldEntities.h"
+#include "LootyBayTimer.h"
 #include "SkeletonExtractor.h"
 #include "CollisionBVH.h"
 
@@ -156,6 +157,7 @@ struct Snapshot {
     std::shared_ptr<const RobRunInventory::State> inventory;
     RobRunCamera::CameraState camera;
     InGameMapState inGameMap;
+    std::optional<LootyBay::Visit> lootyBayVisit;
     std::int32_t localEntityId = -1;
     bool localIsPolice = false;
     Vector3 localPosition{};

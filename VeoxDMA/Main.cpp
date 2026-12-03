@@ -546,6 +546,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 				Perf::Measure(Perf::Metric::InGameMap, [] { Radar::DrawInGameMapOverlay(); });
 				SetStage("draw:money-hud");
 				DrawMoneyHud(frameSnap.get());
+				SetStage("draw:looty-bay-timer");
+				DrawLootyBayHud(frameSnap.get());
 			} else {
 				SetStage("draw:aim");
 				Aim::Draw();

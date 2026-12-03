@@ -875,8 +875,7 @@ std::vector<RobRunMemory::DictEntry> ReadActiveReplicationEntries(
     if (!Il2Cpp::IsClass(serializer, "ReadBattleEntitiesSerializer"))
         return {};
 
-    // The serializer removes this entry on leave even if the door model
-    // retains its previous lock state.
+    // The serializer removes this entry on leave. Entity models can retain their old values.
     const auto registry = ref(serializer, "_entityReplicationDescriptions");
     std::vector<RobRunMemory::DictEntry> entries;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -2548,7 +2547,8 @@ static std::string ReadBuildingName(std::uintptr_t descModelPtr)
     return RobRunMemory::WideToUtf8(wide);
 }
 
-static bool ReadPlotReference(std::uintptr_t object, std::uintptr_t offset, std::uintptr_t& value);
+static bool ReadPlotReference(std::uintptr_t object, std::uintptr_t offset, std::uintptr_t& value,
+    bool fresh = false);
 
 static void ReadDefenseBlock(std::uintptr_t building, std::uintptr_t offset, BuildingInfo& info)
 {
@@ -2568,10 +2568,11 @@ static void ReadDefenseBlock(std::uintptr_t building, std::uintptr_t offset, Bui
 }
 
 static bool ReadPlotReference(std::uintptr_t object, std::uintptr_t offset,
-    std::uintptr_t& value)
+    std::uintptr_t& value, bool fresh)
 {
-    return object > 0x10000 && RobRunMemory::ReadBytes(object + offset, &value, sizeof(value)) &&
-        (value == 0 || value > 0x10000);
+    if (object <= 0x10000) return false;
+    const auto read = fresh ? RobRunMemory::ReadBytesFresh : RobRunMemory::ReadBytes;
+    return read(object + offset, &value, sizeof(value)) && (value == 0 || value > 0x10000);
 }
 
 // Installed room slots and cargo slots both use reference-valued primitives.
@@ -2658,7 +2659,8 @@ static void ReadDoors(std::uintptr_t building, std::uintptr_t offset, BuildingIn
     }
 }
 
-static bool ReadHouseReference(std::uintptr_t object, const char* name, std::uintptr_t& value)
+static bool ReadHouseReference(std::uintptr_t object, const char* name, std::uintptr_t& value,
+    bool fresh = false)
 {
     Il2Cpp::Field field;
     if (!Il2Cpp::FindField(Il2Cpp::ClassOf(object), name, field) || field.offset < 0x10) return false;
@@ -2666,7 +2668,7 @@ static bool ReadHouseReference(std::uintptr_t object, const char* name, std::uin
     if (field.typeCode != rr::Il2CppType::CodeClass &&
         field.typeCode != rr::Il2CppType::CodeGenericInstance &&
         field.typeCode != rr::Il2CppType::CodeObject && field.typeCode != arrayType) return false;
-    return ReadPlotReference(object, field.offset, value);
+    return ReadPlotReference(object, field.offset, value, fresh);
 }
 
 static bool ReadHouseDescription(std::uintptr_t object, const char* name, std::uintptr_t& value)
@@ -2709,20 +2711,6 @@ static bool ReadHouseTimestamp(std::uintptr_t object, const char* name, std::int
         return RobRunMemory::ReadBytes(object + field.offset, &value, sizeof(value));
     std::uintptr_t wrapper = 0;
     return ReadHouseReference(object, name, wrapper) && Il2Cpp::ReadPrimitiveInt64(wrapper, value);
-}
-
-static bool ReadHouseBool(std::uintptr_t object, const char* name, bool& value)
-{
-    Il2Cpp::Field field;
-    if (!Il2Cpp::FindField(Il2Cpp::ClassOf(object), name, field) || field.offset < 0x10) return false;
-    if (field.typeCode == rr::Il2CppType::CodeBoolean) {
-        std::uint8_t raw = 0;
-        if (!RobRunMemory::ReadBytes(object + field.offset, &raw, sizeof(raw)) || raw > 1) return false;
-        value = raw != 0;
-        return true;
-    }
-    std::uintptr_t wrapper = 0;
-    return ReadHouseReference(object, name, wrapper) && Il2Cpp::ReadPrimitiveBool(wrapper, value);
 }
 
 static std::uint64_t HouseDeadline(std::int64_t end, std::int64_t battleNowMs)
@@ -3242,25 +3230,34 @@ static std::optional<std::int64_t> LaunderTicks(std::int64_t& dirty, const Money
     return ticks;
 }
 
-static std::int64_t LaunderingEnd(const MoneyRules& rules, int dirtyCash, int modifier,
-    std::int64_t lastTick, std::int64_t vipEnd)
+static std::optional<std::int64_t> LaunderingRemainingMs(const MoneyRules& rules, int dirtyCash,
+    int modifier, std::int64_t lastTick, std::int64_t vipEnd, std::int64_t now)
 {
     std::int64_t dirty = dirtyCash;
-    const auto vipTicks = vipEnd > lastTick ? (vipEnd - lastTick) / rules.period : 0;
-    std::int64_t ticks = 0;
-    if (vipTicks) {
-        if (!rules.vipBonusAvailable) return 0;
-        const auto boosted = LaunderTicks(dirty, rules, modifier + rules.vipBonus, vipTicks);
-        if (!boosted) return 0;
-        ticks = *boosted;
-    }
+    const auto elapsedMs = now - lastTick;
+    const auto elapsedTicks = elapsedMs / rules.period;
+    const auto elapsedVipTicks = vipEnd > lastTick ? (std::min(now, vipEnd) - lastTick) / rules.period : 0;
+    const auto forecastVipTicks = vipEnd > now ? (vipEnd - now) / rules.period : 0;
+    if ((elapsedVipTicks || forecastVipTicks) && !rules.vipBonusAvailable) return std::nullopt;
+
+    // Project the replicated balance through the last complete tick.
+    if (elapsedVipTicks && !LaunderTicks(dirty, rules, modifier + rules.vipBonus, elapsedVipTicks))
+        return std::nullopt;
+    if (!LaunderTicks(dirty, rules, modifier, elapsedTicks - elapsedVipTicks))
+        return std::nullopt;
+    if (!dirty) return 0;
+
+    // The game forecasts VIP ticks from the current clock, then subtracts
+    // the elapsed fraction of the current tick from the total duration.
+    const auto boosted = LaunderTicks(dirty, rules, modifier + rules.vipBonus, forecastVipTicks);
     const auto remaining = LaunderTicks(dirty, rules, modifier, INT32_MAX);
-    if (!remaining || dirty || ticks > (INT64_MAX - lastTick) / rules.period - *remaining) return 0;
-    return lastTick + (ticks + *remaining) * rules.period;
+    if (!boosted || !remaining || dirty) return std::nullopt;
+    return (*boosted + *remaining) * rules.period - elapsedMs % rules.period;
 }
 
 static std::uint64_t ReadMoneyDeadline(const MoneyRules& rules, std::uintptr_t plot, int dirtyCash,
-    float counterModifier, bool cableBroken, std::int64_t lastTick, std::int64_t now)
+    float counterModifier, bool cableBroken, std::int64_t lastTick, std::int64_t now,
+    std::uint64_t observedAtMs)
 {
     std::uintptr_t clan = 0, clanData = 0, vip = 0;
     float clanModifier = 0.f;
@@ -3276,18 +3273,33 @@ static std::uint64_t ReadMoneyDeadline(const MoneyRules& rules, std::uintptr_t p
         return 0;
     const int modifier = static_cast<int>(std::nearbyint((counterModifier + clanModifier) * 100.f)) -
         (cableBroken ? rules.cablePenalty : 0);
-    return HouseDeadline(LaunderingEnd(rules, dirtyCash, modifier, lastTick, vipEnd), now);
+    const auto remaining = LaunderingRemainingMs(rules, dirtyCash, modifier, lastTick, vipEnd, now);
+    constexpr std::int64_t maxDurationMs = 30LL * 24 * 60 * 60 * 1000;
+    // A projection reaching zero cannot confirm completion while the replicated balance is positive.
+    if (!remaining || *remaining <= 0 || *remaining > maxDurationMs) return 0;
+    return observedAtMs + static_cast<std::uint64_t>(*remaining);
+}
+
+template <typename T>
+static bool ReadMoneyPrimitive(std::uintptr_t model, const char* field, const char* dataClass, T& value)
+{
+    std::uintptr_t data = 0;
+    return ReadHouseReference(model, field, data, true) && Il2Cpp::IsClassOrDerived(data, dataClass) &&
+        RobRunMemory::ReadBytesFresh(data + rr::PrimitiveData::value, &value, sizeof(value));
 }
 
 static void ReadMoneyTable(std::uintptr_t building, std::uintptr_t plot, BuildingInfo& room,
-    std::int64_t battleNowMs, const MoneyRules* rules)
+    bool replicated, std::int64_t battleNowMs, const MoneyRules* rules)
 {
     std::uintptr_t model = 0;
-    room.moneyTableAvailable = ReadPlotReference(building, rr::MainBuildingModel::MoneyWorkbench, model) &&
+    if (replicated) {
+        std::uintptr_t liveBuilding = 0;
+        replicated = ReadPlotReference(plot, rr::PlotModel::MainBuilding, liveBuilding, true) && liveBuilding == building;
+    }
+    room.moneyTableAvailable = ReadPlotReference(building, rr::MainBuildingModel::MoneyWorkbench, model, replicated) &&
         (!model || Il2Cpp::IsClass(model, "MoneyWorkbenchModel"));
     if (!room.moneyTableAvailable || !model) return;
     auto& table = room.moneyTable.emplace();
-    table.timerObservedAtMs = GetTickCount64();
     std::uintptr_t location = 0, ids = 0;
     if (ReadHouseDescription(model, "<DescriptionModel>k__BackingField", location) && location) {
         table.hasPosition = ReadHousePosition(location, table.position);
@@ -3295,20 +3307,36 @@ static void ReadMoneyTable(std::uintptr_t building, std::uintptr_t plot, Buildin
             ReadHouseInt(ids, "<ModelEntityId>k__BackingField", table.entityId);
     }
     std::uintptr_t data = 0;
-    if (!ReadHouseReference(model, "_data", data)) return;
-    ReadHouseInt(data, "<DirtyAmount>k__BackingField", table.dirty);
+    if (!ReadHouseReference(model, "_data", data, replicated)) return;
     ReadHouseInt(data, "<CleanAmount>k__BackingField", table.clean);
-    table.activityAvailable = ReadHouseBool(data, "<IsLaunderingActive>k__BackingField", table.active);
     float counterModifier = 0.f;
     table.countersAvailable = ReadMoneyCounters(model, table, counterModifier);
-    bool cableBroken = false;
+
+    if (!replicated) {
+        ReadHouseInt(data, "<DirtyAmount>k__BackingField", table.dirty);
+        return;
+    }
+
+    int dirty = 0;
     std::int64_t lastTick = 0;
-    if (!rules || table.dirty <= 0 || !table.activityAvailable || !table.active || !table.countersAvailable ||
-        !ReadHouseBool(model, "_isLaunderingCableBroken", cableBroken) ||
-        !ReadHouseTimestamp(data, "<LastTickTs>k__BackingField", lastTick) ||
-        lastTick <= 0 || lastTick > battleNowMs) return;
+    std::uint8_t active = 0;
+    const bool haveDirty = ReadMoneyPrimitive(data, "<DirtyAmount>k__BackingField", "CashAmountData", dirty) && dirty >= 0;
+    const bool haveLastTick = ReadMoneyPrimitive(data, "<LastTickTs>k__BackingField", "TimestampData", lastTick);
+    if (!haveDirty) return;
+    table.dirty = dirty;
+    if (!ReadMoneyPrimitive(data, "<IsLaunderingActive>k__BackingField", "BoolData", active) || active > 1)
+        return;
+    table.activityAvailable = true;
+    table.active = active != 0;
+    table.timerObservedAtMs = GetTickCount64();
+
+    std::uint8_t cableBroken = 0;
+    if (!rules || table.dirty <= 0 || !table.active || !table.countersAvailable ||
+        !haveLastTick || lastTick <= 0 || lastTick > battleNowMs ||
+        !ReadMoneyPrimitive(model, "_isLaunderingCableBroken", "BoolData", cableBroken) || cableBroken > 1)
+        return;
     table.readyAtMs = ReadMoneyDeadline(*rules, plot, table.dirty, counterModifier,
-        cableBroken, lastTick, battleNowMs);
+        cableBroken != 0, lastTick, battleNowMs, table.timerObservedAtMs);
 }
 
 static GarageSlot ReadGarageSlot(int number, std::uintptr_t model)
@@ -3434,7 +3462,7 @@ static void ReadPlotOwner(std::uintptr_t model, std::uintptr_t slot, PlotInfo& p
 }
 
 bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, PlotState& out,
-    int webWorkbenchRange, std::int64_t battleNowMs)
+    int webWorkbenchRange, std::int64_t battleNowMs, std::uintptr_t battleUpdater, std::uintptr_t battleModel)
 {
     out = PlotState{};
     if (battleEntities <= 0x10000) return false;
@@ -3468,6 +3496,7 @@ bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, Plot
     const bool canReadWorkbenches = houseRange > 0 && ValidPosition(localPosition) && !localPosition.IsZero();
     MoneyRules moneyRules;
     bool checkedMoneyRules = false, haveMoneyRules = false;
+    std::vector<RobRunMemory::DictEntry> replicated;
     for (const auto& pe : plotEntries) {
         const std::uintptr_t pm = pe.value;
         if (pm <= 0x10000) continue;
@@ -3506,11 +3535,15 @@ bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, Plot
             if (plot.workbenchesScanned) {
                 ReadBuildingFurniture(mainBld, true, plot.mainBuilding);
                 ReadCarGarage(mainBld, rr::MainBuildingModel::CarGarage, plot.mainBuilding);
-                if (!checkedMoneyRules && battleNowMs > 0) {
-                    haveMoneyRules = ReadMoneyRules(moneyRules);
+                if (!checkedMoneyRules) {
+                    replicated = ReadActiveReplicationEntries(battleUpdater, battleModel);
+                    haveMoneyRules = battleNowMs > 0 && !replicated.empty() && ReadMoneyRules(moneyRules);
                     checkedMoneyRules = true;
                 }
-                ReadMoneyTable(mainBld, pm, plot.mainBuilding, battleNowMs, haveMoneyRules ? &moneyRules : nullptr);
+                const bool plotReplicated = std::any_of(replicated.begin(), replicated.end(),
+                    [&](const auto& entry) { return entry.key == plot.plotId; });
+                ReadMoneyTable(mainBld, pm, plot.mainBuilding, plotReplicated, battleNowMs,
+                    haveMoneyRules ? &moneyRules : nullptr);
                 ReadCargoWorkbenches(mainBld, "<CargoOpenWorkbenchesModel>k__BackingField",
                     WorkbenchKind::CargoOpen, plot.mainBuilding, battleNowMs);
                 ReadCargoWorkbenches(mainBld, "<CargoExchangeWorkbenchesModel>k__BackingField",
@@ -3625,15 +3658,6 @@ static bool RememberBuilding(BuildingInfo& live, const BuildingInfo& previous)
         if (table.clean < 0 && old.clean >= 0) { table.clean = old.clean; restored = true; }
         if (table.dirty < 0 && old.dirty >= 0) {
             table.dirty = old.dirty;
-            if (!table.activityAvailable && old.activityAvailable) {
-                table.activityAvailable = true;
-                table.active = old.active;
-            }
-            if (!table.activityAvailable || table.active) {
-                table.readyAtMs = old.readyAtMs;
-                table.timerObservedAtMs = old.timerObservedAtMs;
-                table.timerLastSeen = true;
-            }
             restored = true;
         }
         if (!table.countersAvailable && old.countersAvailable) {
@@ -3694,8 +3718,14 @@ void PlotState::Remember(const PlotState& live, std::uint64_t nowMs)
 {
     for (auto& plot : plots) {
         plot.lastSeen = true;
-        if (plot.mainBuilding.moneyTable)
-            plot.mainBuilding.moneyTable->timerLastSeen = true;
+        if (plot.mainBuilding.moneyTable) {
+            auto& table = *plot.mainBuilding.moneyTable;
+            table.activityAvailable = false;
+            table.active = false;
+            table.readyAtMs = 0;
+            table.timerObservedAtMs = 0;
+            table.timerLastSeen = true;
+        }
     }
     for (const auto& current : live.plots) {
         if (!current.workbenchesScanned) continue;

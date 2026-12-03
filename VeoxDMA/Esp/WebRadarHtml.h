@@ -1706,15 +1706,20 @@ inline const std::string& GetWebRadarHtml()
     }
   }
 
-  function moneyTableStatus(bench, now) {
-    const duration = houseDuration(bench.readyAtMs, bench.timerObservedAtMs || now);
-    return duration ? "ETA " + duration : bench.readyAtMs ? "Finishing" : bench.status;
+  function moneyTableClock() {
+    return (state.houseInfo?.nowMs || 0) + Math.max(0, performance.now() - lastDoorFrameAt);
+  }
+
+  function moneyTableStatus(bench, now = moneyTableClock()) {
+    if (!bench.statusValidUntilMs || now >= bench.statusValidUntilMs) return "ETA unavailable";
+    const duration = houseDuration(bench.readyAtMs, now);
+    return duration ? "ETA " + duration : (bench.status || "ETA unavailable");
   }
 
   function workbenchLines(bench, now) {
     const lines = [bench.name];
     if (bench.isMoneyTable) {
-      lines.push(moneyTableStatus(bench, now));
+      lines.push(moneyTableStatus(bench));
       lines.push(bench.amounts, bench.counters);
       return lines;
     }
@@ -1755,14 +1760,16 @@ inline const std::string& GetWebRadarHtml()
     const contents = chkWorkbenchContents.checked;
     const plantLevels = chkPlantLevels.checked;
     const now = houseClock();
-    const hasTimer = house.buildings.some(b => b.moneyTable?.readyAtMs || b.workbenches.some(w => w.readyAtMs));
-    const timerSecond = house.lastSeen || hasTimer ? Math.floor(now / 1000) : 0;
+    const money = house.buildings.find(b => b.moneyTable)?.moneyTable;
+    const moneyStatus = money ? moneyTableStatus(money) : "";
+    const hasWorkbenchTimer = house.buildings.some(b => b.workbenches.some(w => w.readyAtMs));
+    const timerSecond = house.lastSeen || hasWorkbenchTimer ? Math.floor(now / 1000) : 0;
     houseDetailsBody.style.fontSize = houseFont.value + "px";
     if (lastHouseDetails?.house === house && lastHouseDetails.metres === metres &&
         lastHouseDetails.contents === contents && lastHouseDetails.plantLevels === plantLevels &&
-        lastHouseDetails.timerSecond === timerSecond) return;
+        lastHouseDetails.timerSecond === timerSecond && lastHouseDetails.moneyStatus === moneyStatus) return;
     const scrollTop = lastHouseDetails?.house.id === house.id ? houseDetailsBody.scrollTop : 0;
-    lastHouseDetails = {house, metres, contents, plantLevels, timerSecond};
+    lastHouseDetails = {house, metres, contents, plantLevels, timerSecond, moneyStatus};
     const details = document.createDocumentFragment();
     function line(text, className) {
       const row = document.createElement("div");
@@ -2203,7 +2210,7 @@ inline const std::string& GetWebRadarHtml()
       const count = group.benches.length > 1 ? String(group.benches.length) : "";
       if (pin.dot.textContent !== count) pin.dot.textContent = count;
       const money = group.benches.length === 1 && group.benches[0].isMoneyTable ? group.benches[0] : null;
-      const pill = money ? label + " · " + moneyTableStatus(money, houseClock()) : label;
+      const pill = money ? label + " · " + moneyTableStatus(money) : label;
       drawNamePill(group.x, group.y - radius - 3, pill, money ? "#ffdb82" : "#afdfff", fontPx, bounds);
     }
     for (const [key, pin] of workbenchPins) {

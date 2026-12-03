@@ -320,6 +320,6 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
 const char* KindName(Kind kind);
 
 bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, PlotState& out,
-    int webWorkbenchRange, std::int64_t battleNowMs);
+    int webWorkbenchRange, std::int64_t battleNowMs, std::uintptr_t battleUpdater, std::uintptr_t battleModel);
 
 } // namespace RobRunWorld

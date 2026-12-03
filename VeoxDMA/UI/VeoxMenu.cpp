@@ -350,6 +350,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Money & Value HUD", 1, 0 },
 	// Visuals -> Skeleton & VisCheck
 	{ "Draw Skeleton", 1, 1 }, { "Bone Thickness", 1, 1 }, { "Head Circle", 1, 1 },
+	{ "Per-bone skeleton visibility", 1, 1 },
 	{ "Character Chams", 1, 1 }, { "Fill Opacity", 1, 1 }, { "Limb Thickness", 1, 1 },
 	{ "Chams Outline", 1, 1 }, { "Chams VisCheck", 1, 1 }, { "Enable VisCheck", 1, 1 },
 	{ "Enable WallCheck", 1, 1 }, { "Reload BVH", 1, 1 }, { "Show BVH", 1, 1 },
@@ -371,6 +372,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Sprinting Tag", 1, 2 },
 	{ "Firing", 1, 2 }, { "Reloading", 1, 2 }, { "Armor", 1, 2 }, { "Armor Value", 1, 2 },
 	{ "Stamina", 1, 2 }, { "State Tag Colour", 1, 2 }, { "Name", 1, 2 }, { "Color names by role", 1, 2 },
+	{ "Color boxes and skeletons by role", 1, 2 },
 	{ "Criminal", 1, 2 }, { "Police", 1, 2 }, { "Civilian", 1, 2 }, { "Hubber", 1, 2 },
 	{ "Pose Smoothing", 1, 2 }, { "Blend Alpha", 1, 2 }, { "Native Camera", 1, 2 },
 	// World -> World & Loot
@@ -2497,6 +2499,7 @@ void DrawVisualsSkeleton()
 		ToggleRow("Draw Skeleton", &ConfigInstance.Player.Skeleton);
 		SliderFloatRow("Bone Thickness", &ConfigInstance.Player.SkeletonThickness, 0.5f, 6.0f, " px");
 		ToggleRow("Head Circle", &ConfigInstance.Player.HeadCircle);
+		ToggleRow("Per-bone skeleton visibility", &ConfigInstance.Player.SkeletonBoneVisCheck);
 
 		SectionLabel("3D Capsule Chams");
 		ColorToggleRow("Character Chams", &ConfigInstance.Player.Chams, ConfigInstance.Player.ChamsColour);
@@ -2608,7 +2611,9 @@ void DrawVisualsStates()
 		ToggleRow("Clan Tag", &ConfigInstance.Player.ShowClanTag);
 		ColorRow("Name", ConfigInstance.Player.NameColour);
 		ToggleRow("Color names by role", &ConfigInstance.Player.NameByRole);
-		if (ConfigInstance.Player.NameByRole)
+		ToggleRow("Color boxes and skeletons by role", &ConfigInstance.Player.EspByRole);
+		if (ConfigInstance.Player.NameByRole || ConfigInstance.Player.EspByRole ||
+			(ConfigInstance.Player.ShowRole && ConfigInstance.Player.ExpRoleColors))
 		{
 			ColorRow("Criminal", ConfigInstance.Player.CriminalColour);
 			ColorRow("Police", ConfigInstance.Player.PoliceColour);

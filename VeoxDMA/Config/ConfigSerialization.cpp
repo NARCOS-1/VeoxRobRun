@@ -210,6 +210,7 @@ json SerializePlayer(const PlayerConfig& c)
 	s[LIT("SpectatorAlert")] = c.SpectatorAlert;
 	s[LIT("ShowWeaponSprite")] = c.WeaponSprite;
 	s[LIT("NameByRole")] = c.NameByRole;
+	s[LIT("EspByRole")] = c.EspByRole;
 	WriteColour(s, LIT("CriminalColour"), c.CriminalColour);
 	WriteColour(s, LIT("PoliceColour"), c.PoliceColour);
 	WriteColour(s, LIT("CivilianColour"), c.CivilianColour);
@@ -238,6 +239,7 @@ json SerializePlayer(const PlayerConfig& c)
 	s[LIT("ChamsScale")] = c.ChamsScale;
 	s[LIT("Skeleton")] = c.Skeleton;
 	s[LIT("SkeletonThickness")] = c.SkeletonThickness;
+	s[LIT("SkeletonBoneVisCheck")] = c.SkeletonBoneVisCheck;
 	s[LIT("HeadCircle")] = c.HeadCircle;
 	s[LIT("HiddenAlpha")] = c.HiddenAlpha;
 	s[LIT("VisMaxDistance")] = c.VisMaxDistance;
@@ -341,6 +343,7 @@ void DeserializePlayer(PlayerConfig& c, const json& j)
 	c.ShowStamina = s.value(LIT("ShowStamina"), c.ShowStamina);
 	c.SpectatorAlert = s.value(LIT("SpectatorAlert"), c.SpectatorAlert);
 	c.NameByRole = s.value(LIT("NameByRole"), c.NameByRole);
+	c.EspByRole = s.value(LIT("EspByRole"), false);
 	ReadColourStrict(j, name, LIT("CriminalColour"), c.CriminalColour);
 	ReadColourStrict(j, name, LIT("PoliceColour"), c.PoliceColour);
 	ReadColourStrict(j, name, LIT("CivilianColour"), c.CivilianColour);
@@ -369,6 +372,7 @@ void DeserializePlayer(PlayerConfig& c, const json& j)
 	c.ChamsScale = s.value(LIT("ChamsScale"), c.ChamsScale);
 	c.Skeleton = s.value(LIT("Skeleton"), c.Skeleton);
 	c.SkeletonThickness = s.value(LIT("SkeletonThickness"), c.SkeletonThickness);
+	c.SkeletonBoneVisCheck = s.value(LIT("SkeletonBoneVisCheck"), true);
 	c.HeadCircle = s.value(LIT("HeadCircle"), c.HeadCircle);
 	c.HiddenAlpha = s.value(LIT("HiddenAlpha"), c.HiddenAlpha);
 	c.VisMaxDistance = s.value(LIT("VisMaxDistance"), c.VisMaxDistance);

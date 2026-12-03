@@ -12,6 +12,7 @@
 #include <cfloat>
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <unordered_map>
 
 static CharacterMesh::Mesh g_charMesh;
@@ -556,6 +557,19 @@ static void DrawOffscreenArrow(ImDrawList* dl, int screenW, int screenH,
 	Esp::DrawOutlinedText(dl, txtPos, color, font, distanceFontSize, distBuf);
 }
 
+static std::optional<ImU32> GetRolePaletteColour(RobRunReader::PlayerRole role, const PlayerConfig& pcfg)
+{
+	using RobRunReader::PlayerRole;
+	switch (role) {
+	case PlayerRole::Robber: return Esp::D2DColorToImU32(pcfg.CriminalColour);
+	case PlayerRole::Cop: return Esp::D2DColorToImU32(pcfg.PoliceColour);
+	case PlayerRole::Citizen:
+	case PlayerRole::Settler: return Esp::D2DColorToImU32(pcfg.CivilianColour);
+	case PlayerRole::Hubber: return Esp::D2DColorToImU32(pcfg.HubberColour);
+	default: return std::nullopt;
+	}
+}
+
 void DrawPlayers()
 {
 	static int drawCount = 0;
@@ -633,6 +647,13 @@ void DrawPlayers()
 	thread_local std::unordered_map<int, EntityVisSmooth> visSmoothMap;
 	thread_local std::uint64_t visSmoothFrame = 0;
 	++visSmoothFrame;
+	const bool skeletonBoneVisCheck = pcfg.SkeletonBoneVisCheck;
+	thread_local bool lastSkeletonBoneVisCheck = skeletonBoneVisCheck;
+	if (lastSkeletonBoneVisCheck != skeletonBoneVisCheck) {
+		for (auto& entry : visSmoothMap)
+			entry.second.bones.clear();
+		lastSkeletonBoneVisCheck = skeletonBoneVisCheck;
+	}
 
 	const float rawDt = ImGui::GetIO().DeltaTime;
 	const float dt = std::clamp(std::isfinite(rawDt) && rawDt > 0.f ? rawDt : (1.f / 60.f), 0.001f, 0.10f);
@@ -706,6 +727,9 @@ void DrawPlayers()
 		if (!pcfg.EspEnabled)
 			continue;
 
+		const auto role = RobRunReader::RoleIdentity(ent.role, ent.roleName);
+		const auto rolePaletteCol = GetRolePaletteColour(role, pcfg);
+		const bool geometryByRole = !isTeammate && pcfg.EspByRole && rolePaletteCol.has_value();
 		const float maxBoneDist = ent.inVehicle ? 12.0f : 4.5f;
 
 		// Update per-entity and per-bone smooth visibility transitions.
@@ -746,14 +770,14 @@ void DrawPlayers()
 		const ImU32 teamCol = Esp::D2DColorToImU32(pcfg.TeammateColour);
 		const ImU32 teamBoxCol = Esp::D2DColorToImU32(pcfg.TeammateBoxColour);
 		const ImU32 teamSkelCol = Esp::D2DColorToImU32(pcfg.TeammateSkeletonColour);
-		const ImU32 boxCol = isTeammate ? teamBoxCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.BoxColour), alphaMult);
 		const ImU32 nameCol = isTeammate ? teamCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.NameColour), alphaMult);
 		const ImU32 distCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.DistanceColour), alphaMult);
 		const ImU32 weapCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.WeaponColour), alphaMult);
 		const ImU32 roleCol = isTeammate ? teamCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.RoleColour), alphaMult);
 		const ImU32 lookCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.LookingColour), alphaMult);
 		const ImU32 stateCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.StateColour), alphaMult);
-		const ImU32 espCol = isTeammate ? teamSkelCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.TextColour), alphaMult);
+		const ImU32 skeletonCol = isTeammate ? teamSkelCol
+			: (geometryByRole ? *rolePaletteCol : Esp::D2DColorToImU32(pcfg.TextColour));
 
 		// Status Ring: Subtle screen-space halo around torso/head centroid when visible (item 8)
 		if (!isTeammate && pcfg.StatusRing && ent.visibilityChecked && ent.visible)
@@ -782,10 +806,12 @@ void DrawPlayers()
 		float minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX;
 
 		const bool drawSkeleton = isTeammate ? pcfg.TeammateSkeleton : pcfg.Skeleton;
+		const bool skeletonVisActive = skeletonBoneVisCheck && visChecked;
 		const ImU32 visCol = Esp::D2DColorToImU32(pcfg.VisibleColour);
 		// Hidden bones stay dimmed at HiddenAlpha even when another limb (e.g. forearm) peeks out.
 		const ImU32 hidCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.HiddenColour), hiddenAlpha);
-		const ImU32 visibleBoneCol = isTeammate ? teamSkelCol : visCol;
+		const ImU32 visibleBoneCol = (isTeammate || geometryByRole) ? skeletonCol : visCol;
+		const ImU32 hiddenBoneCol = geometryByRole ? Esp::ScaleAlpha(skeletonCol, hiddenAlpha) : hidCol;
 
 		for (std::size_t segIdx = 0; segIdx < ent.bones.size(); ++segIdx)
 		{
@@ -799,8 +825,8 @@ void DrawPlayers()
 
 			if (drawSkeleton)
 			{
-				if (!visChecked) {
-					dl->AddLine(a, b, espCol, pcfg.SkeletonThickness);
+				if (!skeletonVisActive) {
+					dl->AddLine(a, b, skeletonCol, pcfg.SkeletonThickness);
 				} else {
 					const std::uint64_t segKey = seg.id ? seg.id : (static_cast<std::uint64_t>(segIdx) + 1ULL);
 					BoneVisSmooth& bs = visSmooth.bones[segKey];
@@ -866,16 +892,16 @@ void DrawPlayers()
 							const float nextLim = (si == 0 && splits[1] < 1.f) ? splits[1] : 1.f;
 							const float fLo = std::max(prevLim, sp - kFeather);
 							const float fHi = std::min(nextLim, sp + kFeather);
-							const ImU32 fromCol = curVis ? visibleBoneCol : hidCol;
-							const ImU32 toCol = curVis ? hidCol : visibleBoneCol;
+							const ImU32 fromCol = curVis ? visibleBoneCol : hiddenBoneCol;
+							const ImU32 toCol = curVis ? hiddenBoneCol : visibleBoneCol;
 							drawSpan(fLo, fromCol);
 							drawSpan(sp, Esp::LerpColour(fromCol, toCol, 0.35f));
 							drawSpan(fHi, Esp::LerpColour(fromCol, toCol, 0.70f));
 							curVis = !curVis;
 						}
-						drawSpan(1.f, curVis ? visibleBoneCol : hidCol);
+						drawSpan(1.f, curVis ? visibleBoneCol : hiddenBoneCol);
 					} else {
-						const ImU32 segCol = Esp::LerpColour(hidCol, visibleBoneCol, bs.vis);
+						const ImU32 segCol = Esp::LerpColour(hiddenBoneCol, visibleBoneCol, bs.vis);
 						dl->AddLine(a, b, segCol, pcfg.SkeletonThickness);
 					}
 				}
@@ -897,9 +923,9 @@ void DrawPlayers()
 			if (ProjectWithRadius(viewProjection, center, headRadius,
 					screenW, screenH, sc, sr))
 			{
-				const ImU32 headCol = visChecked
-					? Esp::LerpColour(hidCol, visibleBoneCol, visSmooth.headVis)
-					: espCol;
+				const ImU32 headCol = skeletonVisActive
+					? Esp::LerpColour(hiddenBoneCol, visibleBoneCol, visSmooth.headVis)
+					: skeletonCol;
 				dl->AddCircle(sc, sr, headCol, 0, 2.f);
 			}
 		}
@@ -928,8 +954,12 @@ void DrawPlayers()
 		const bool drawBox = isTeammate ? pcfg.TeammateBox : pcfg.BoxEsp;
 		if (boxValid && drawBox)
 		{
-			ImU32 currentBoxCol = boxCol;
-			if (visActive) {
+			ImU32 currentBoxCol = isTeammate ? teamBoxCol : Esp::D2DColorToImU32(pcfg.BoxColour);
+			if (geometryByRole) {
+				currentBoxCol = (visActive && !ent.visible)
+					? Esp::ScaleAlpha(*rolePaletteCol, hiddenAlpha)
+					: *rolePaletteCol;
+			} else if (visActive) {
 				currentBoxCol = ent.visible ? visCol : hidCol;
 			}
 			Esp::DrawCornerBox(dl, ImVec2(minX - 4.f, minY - 4.f),
@@ -1010,21 +1040,11 @@ void DrawPlayers()
 			return y + fullSize.y;
 		};
 
-		// Resolve role color once — used for name and role tag
-		const std::string roleLabel =
-			RobRunReader::RoleLabel(ent.role, ent.roleName);
-		using RobRunReader::PlayerRole;
-		const auto role = RobRunReader::RoleIdentity(ent.role, ent.roleName);
+		const std::string roleLabel(RobRunReader::PlayerRoleName(role));
 		ImU32 roleBasedCol = nameCol;
 		if (!isTeammate && pcfg.NameByRole && !roleLabel.empty()) {
-			if (role == PlayerRole::Robber)
-				roleBasedCol = Esp::D2DColorToImU32(pcfg.CriminalColour);
-			else if (role == PlayerRole::Cop)
-				roleBasedCol = Esp::D2DColorToImU32(pcfg.PoliceColour);
-			else if (role == PlayerRole::Citizen || role == PlayerRole::Settler)
-				roleBasedCol = Esp::D2DColorToImU32(pcfg.CivilianColour);
-			else if (role == PlayerRole::Hubber)
-				roleBasedCol = Esp::D2DColorToImU32(pcfg.HubberColour);
+			if (rolePaletteCol)
+				roleBasedCol = *rolePaletteCol;
 			if (alphaMult < 1.f)
 				roleBasedCol = Esp::ScaleAlpha(roleBasedCol, alphaMult);
 		}
@@ -1138,14 +1158,8 @@ void DrawPlayers()
 		{
 			ImU32 roleTextCol = roleCol;
 			if (pcfg.ExpRoleColors && !roleLabel.empty()) {
-				if (role == PlayerRole::Robber)
-					roleTextCol = Esp::D2DColorToImU32(pcfg.CriminalColour);
-				else if (role == PlayerRole::Cop)
-					roleTextCol = Esp::D2DColorToImU32(pcfg.PoliceColour);
-				else if (role == PlayerRole::Citizen || role == PlayerRole::Settler)
-					roleTextCol = Esp::D2DColorToImU32(pcfg.CivilianColour);
-				else if (role == PlayerRole::Hubber)
-					roleTextCol = Esp::D2DColorToImU32(pcfg.HubberColour);
+				if (rolePaletteCol)
+					roleTextCol = *rolePaletteCol;
 				if (alphaMult < 1.f)
 					roleTextCol = Esp::ScaleAlpha(roleTextCol, alphaMult);
 			}
@@ -1153,7 +1167,7 @@ void DrawPlayers()
 				stateSegs.push_back({ "[" + roleLabel + "]", roleTextCol });
 		}
 		if (pcfg.ShowBagValueTag && ent.bagValue > 0) {
-			const char* bagTag = role == PlayerRole::Cop
+			const char* bagTag = role == RobRunReader::PlayerRole::Cop
 				? "CBAG" : "RBAG";
 			stateSegs.push_back({ "[" + std::string(bagTag) + ":$"
 				+ std::to_string(ent.bagValue) + "]",

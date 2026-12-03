@@ -191,6 +191,7 @@ public:
 	bool StatusRing = true;
 
 	bool NameByRole = true;
+	bool EspByRole = false;
 	D2D1::ColorF CriminalColour = Colour(255, 85, 85);
 	D2D1::ColorF PoliceColour = Colour(80, 175, 255);
 	D2D1::ColorF CivilianColour = Colour(100, 235, 130);
@@ -226,6 +227,7 @@ public:
 	D2D1::ColorF ChamsOutlineColour = Colour(200, 180, 255);
 	float ChamsScale = 1.0f;
 	bool Skeleton = true;
+	bool SkeletonBoneVisCheck = true;
 	float SkeletonThickness = 2.0f;
 	bool HeadCircle = true;
 

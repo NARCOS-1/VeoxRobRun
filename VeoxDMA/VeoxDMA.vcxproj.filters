@@ -35,6 +35,9 @@
     <ClCompile Include="Misc\Input.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="Misc\Perf.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Misc\Pch\Pch.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -356,6 +359,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Misc\Diag.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Misc\Perf.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="UI\imgui_edited.hpp">

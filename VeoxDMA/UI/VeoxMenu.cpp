@@ -2567,6 +2567,7 @@ void DrawVisualsSkeleton()
 			ImGui::EndDisabled();
 		}
 		SliderIntRow("Vis Ray Count", &ConfigInstance.Player.VisRayCount, 2, 12);
+		ImGui::SetItemTooltip("2–3 checks head and chest. 4–5 adds pelvis and feet. 6 also checks hands. 7 and up checks individual bones.");
 		SliderFloatRow("Vis Max Dist", &ConfigInstance.Player.VisMaxDistance, 0.f, 500.f, " m");
 		SliderFloatRow("Hidden Alpha", &ConfigInstance.Player.HiddenAlpha, 0.f, 1.f);
 		ToggleRow("Car Cabin Solid", &ConfigInstance.Player.CarCabinSolid);

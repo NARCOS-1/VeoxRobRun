@@ -24,6 +24,7 @@
 #include "ImGUI/imgui.h"
 #include "Overlay/Overlay.h"
 #include "Overlay/Backdrop.h"
+#include "Misc/Perf.h"
 #include <atomic>
 #include <mutex>
 #include <cstdio>
@@ -237,6 +238,7 @@ static void StartAttachLoop()
 {
 	g_stopAttach.store(false);
 	g_attachThread = std::thread([] {
+		Perf::SetTraceWorker(Perf::TraceWorker::Attach);
 		// The SEH translator is per-thread; this one is not the WinMain thread.
 		_set_se_translator(SeTranslator);
 		while (!g_stopAttach.load()) {
@@ -409,6 +411,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 	printf("VeoxDMA - Starting...\n");
 	Diag("=== VeoxDMA starting (pid %lu) ===", GetCurrentProcessId());
 	DLOG("=== WinMain entry ===");
+	const Perf::Capture perfCapture;
 
 	SetStage("runtime-dlls");
 	if (!TargetProcess.LoadRuntime())
@@ -509,7 +512,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 					ConfigInstance.Radar.Hide3DEspOnFullMap;
 				if (!suppress3D) {
 					SetStage("draw:players");
-					DrawPlayers();
+					Perf::Measure(Perf::Metric::PlayerEsp, [] { DrawPlayers(); });
 					SetStage("draw:bvh");
 					DrawBvhDebug();
 					if (g_ignoreBvhSurfacePressed && IgnoreHighlightedBvhSurface())
@@ -518,7 +521,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 					DrawGrenadePrediction(frameSnap.get());
 					const auto& overlay = ConfigInstance.Overlay;
 					SetStage("draw:world");
-					DrawWorldEntities(frameSnap.get());
+					Perf::Measure(Perf::Metric::WorldEsp, [&] { DrawWorldEntities(frameSnap.get()); });
 					if (!overlay.BattleMode || overlay.BattleModeKeepHouseInfo) {
 						SetStage("draw:house");
 						DrawHouseInfo(frameSnap.get());
@@ -527,11 +530,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 					DrawUnrevealedLootLabels(frameSnap.get());
 					if (!overlay.BattleMode || overlay.BattleModeKeepMinimap) {
 						SetStage("draw:radar");
-						Radar::Draw();
+						Perf::Measure(Perf::Metric::Minimap, [] { Radar::Draw(); });
 					}
 					if (!overlay.BattleMode || overlay.BattleModeKeepFullMap) {
 						SetStage("draw:fullmap");
-						Radar::DrawFullMap();
+						Perf::Measure(Perf::Metric::FullMap, [] { Radar::DrawFullMap(); });
 					}
 					SetStage("draw:aim");
 					Aim::Draw();
@@ -540,7 +543,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 					RobRunReader::ReportRenderState(false, FLT_MAX);
 				}
 				SetStage("draw:ingamemap");
-				Radar::DrawInGameMapOverlay();
+				Perf::Measure(Perf::Metric::InGameMap, [] { Radar::DrawInGameMapOverlay(); });
 				SetStage("draw:money-hud");
 				DrawMoneyHud(frameSnap.get());
 			} else {

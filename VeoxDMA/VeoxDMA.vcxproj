@@ -121,6 +121,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClCompile Include="Memory\Memory.cpp" />
     <ClCompile Include="Misc\CheatFunction.cpp" />
     <ClCompile Include="Misc\Input.cpp" />
+    <ClCompile Include="Misc\Perf.cpp" />
     <ClCompile Include="Misc\Pch\Pch.cpp">
       <PrecompiledHeader Condition="'$(Platform)'=='x64'">Create</PrecompiledHeader>
     </ClCompile>
@@ -224,6 +225,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClInclude Include="Misc\Input.h" />
     <ClInclude Include="Misc\Pch\Pch.h" />
     <ClInclude Include="Misc\Diag.h" />
+    <ClInclude Include="Misc\Perf.h" />
     <ClInclude Include="Misc\Vector.h" />
     <ClInclude Include="SDK\RobRunSDK.h" />
     <ClInclude Include="SDK\Matrix4x4.h" />

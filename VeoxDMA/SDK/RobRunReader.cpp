@@ -13,6 +13,7 @@ extern void RequestReattach();
 #include "Config/LootFilterData.h"
 #include "DebugLog.h"
 #include "Misc/Diag.h"
+#include "Misc/Perf.h"
 #include "Overlay.h"
 #include "Esp/HouseExport.h"
 #include "Esp/WebRadar.h"
@@ -23,10 +24,12 @@ extern void RequestReattach();
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -155,7 +158,7 @@ static bool MaybeRefreshDmaCaches(const char* reason, std::uint64_t cooldownMs)
         return false;
     if (!g_lastCacheRefreshMs.compare_exchange_strong(prev, now, std::memory_order_relaxed))
         return false;
-    TargetProcess.RefreshAllCaches();
+    TargetProcess.RefreshAllCaches(reason);
     static std::uint64_t lastLogMs = 0;
     if (now - lastLogMs >= 5000) {
         lastLogMs = now;
@@ -201,7 +204,8 @@ static bool CheckGameProcessAlive(bool force = false)
     if (attachedPid <= 0)
         return true;
 
-    TargetProcess.RefreshProcessesFast();
+    const Perf::TraceSpan trace(Perf::TraceOp::WatchdogCheck, 2'000);
+    TargetProcess.RefreshProcessesFast("watchdog");
     const DWORD livePid = TargetProcess.GetPidFromName("ROB RUN.exe");
     if (livePid == 0 || static_cast<int>(livePid) != attachedPid) {
         if (!g_reattachSignaled.exchange(true, std::memory_order_acq_rel)) {
@@ -241,6 +245,7 @@ static bool IsBvhActiveForCurrentLocation(bool allowUnknown = true)
 static void MarkSessionChanged()
 {
     ++sessionGeneration;
+    Perf::SetTraceScene(sessionGeneration.load(std::memory_order_relaxed), Perf::TraceMode::Inactive);
     g_cameraInvalidated.store(true, std::memory_order_release);
     MaybeRefreshDmaCaches("sessionChanged", 0);
     DLOG("SessionChange: gen=%llu bm=0x%llx be=0x%llx lc=0x%llx game=0x%llx",
@@ -413,6 +418,7 @@ static std::unordered_map<std::int32_t, DetailCacheEntry> detailCache;
 struct RigCacheEntry {
     std::uintptr_t view = 0;
     std::uint64_t layoutStamp = 0;
+    std::uint64_t hierarchyStamp = 0;
     std::uint64_t fallbackStamp = 0;
     bool layoutValid = false;
     Skeleton::RigLayout layout;
@@ -465,6 +471,27 @@ struct RigCacheEntry {
     int vehBackRejects = 0;
 };
 static std::unordered_map<std::int32_t, RigCacheEntry> rigCache;
+
+struct RigLayoutRequest {
+    std::int32_t entityId;
+    std::uintptr_t view;
+    std::uint64_t session;
+    std::uint64_t stamp;
+    bool upgrade;
+};
+
+struct RigLayoutResult {
+    RigLayoutRequest request;
+    std::optional<Skeleton::RigLayout> layout;
+};
+
+// Keep one discovery outstanding. Only the pose worker updates rigCache.
+static std::mutex g_rigLayoutMutex;
+static std::condition_variable g_rigLayoutChanged;
+static std::atomic<bool> g_rigLayoutStop{ true };
+static std::optional<RigLayoutRequest> g_rigLayoutRequest;
+static std::optional<RigLayoutResult> g_rigLayoutResult;
+static std::thread g_rigLayoutThread;
 
 struct RectTransformCache {
     std::uintptr_t managed = 0;
@@ -811,13 +838,149 @@ static bool DmaReadFresh(std::uint64_t address, void* buffer, std::size_t size)
     return TargetProcess.ReadFresh(static_cast<std::uintptr_t>(address), buffer, size);
 }
 
+static int RigLimbScore(const Skeleton::RigLayout& layout)
+{
+    return 4 * ((layout.leftHip >= 0) + (layout.rightHip >= 0) +
+                (layout.leftKnee >= 0) + (layout.rightKnee >= 0)) +
+           2 * ((layout.leftFoot >= 0) + (layout.rightFoot >= 0) +
+                (layout.leftShoulder >= 0) + (layout.rightShoulder >= 0) +
+                (layout.leftElbow >= 0) + (layout.rightElbow >= 0) +
+                (layout.leftHand >= 0) + (layout.rightHand >= 0));
+}
+
+static bool RigMissingLimbs(const Skeleton::RigLayout& layout)
+{
+    constexpr int completeRigScore = 32;
+    return RigLimbScore(layout) < completeRigScore;
+}
+
+static bool BuildBestRigLayout(std::uintptr_t view, const Skeleton::ReadFn& read, Skeleton::RigLayout& layout)
+{
+    if (!Skeleton::BuildLayoutFromView(view, read, layout))
+        return Skeleton::BuildLayoutByName(view, read, layout);
+    if (RigMissingLimbs(layout)) {
+        Skeleton::RigLayout byName;
+        if (Skeleton::BuildLayoutByName(view, read, byName) && RigLimbScore(byName) > RigLimbScore(layout))
+            layout = std::move(byName);
+    }
+    return true;
+}
+
+static void StartRigLayoutWorker()
+{
+    g_rigLayoutStop.store(false, std::memory_order_relaxed);
+    g_rigLayoutThread = std::thread([] {
+        VeoxInstallSeTranslator();
+        Perf::SetTraceWorker(Perf::TraceWorker::Rig);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        std::unique_lock lock(g_rigLayoutMutex);
+        for (;;) {
+            g_rigLayoutChanged.wait(lock, [] {
+                return g_rigLayoutStop.load(std::memory_order_relaxed) ||
+                    (g_rigLayoutRequest.has_value() && !g_rigLayoutResult.has_value());
+            });
+            if (g_rigLayoutStop.load(std::memory_order_relaxed))
+                return;
+            const auto request = *g_rigLayoutRequest;
+            lock.unlock();
+
+            RigLayoutResult result{ request, std::nullopt };
+            const auto currentSession = [&] {
+                return !g_rigLayoutStop.load(std::memory_order_relaxed) &&
+                    sessionGeneration.load(std::memory_order_acquire) == request.session;
+            };
+            if (currentSession()) {
+                const Perf::Timer perf(Perf::Metric::RigLayoutBuild);
+                const Perf::TraceSpan trace(Perf::TraceOp::RigLayoutBuild, 2'000,
+                    request.upgrade ? "upgrade" : "initial");
+                try {
+                    const Skeleton::ReadFn read = [&](std::uint64_t address, void* out, std::size_t size) {
+                        return currentSession() && DmaReadFresh(address, out, size);
+                    };
+                    Skeleton::RigLayout layout;
+                    if (BuildBestRigLayout(request.view, read, layout) && Skeleton::ValidateHierarchy(layout, read))
+                        result.layout = std::move(layout);
+                } catch (...) {
+                    DLOG("Rig layout discovery failed");
+                }
+            }
+
+            lock.lock();
+            g_rigLayoutResult = std::move(result);
+        }
+    });
+}
+
+static void StopRigLayoutWorker()
+{
+    {
+        std::lock_guard lock(g_rigLayoutMutex);
+        g_rigLayoutStop.store(true, std::memory_order_relaxed);
+    }
+    g_rigLayoutChanged.notify_one();
+    if (g_rigLayoutThread.joinable())
+        g_rigLayoutThread.join();
+    std::lock_guard lock(g_rigLayoutMutex);
+    g_rigLayoutRequest.reset();
+    g_rigLayoutResult.reset();
+}
+
+static bool CollectRigLayout()
+{
+    std::optional<RigLayoutResult> result;
+    {
+        std::lock_guard lock(g_rigLayoutMutex);
+        if (!g_rigLayoutResult)
+            return !g_rigLayoutRequest;
+        result = std::move(g_rigLayoutResult);
+        g_rigLayoutResult.reset();
+        g_rigLayoutRequest.reset();
+    }
+
+    const auto& request = result->request;
+    if (sessionGeneration.load(std::memory_order_relaxed) != request.session)
+        return true;
+    const auto view = cachedViewOwner.find(request.entityId);
+    const auto entry = rigCache.find(request.entityId);
+    if (view == cachedViewOwner.end() || view->second != request.view || entry == rigCache.end())
+        return true;
+    auto& rig = entry->second;
+    if (rig.view != request.view || rig.layoutStamp != request.stamp || rig.layoutValid != request.upgrade)
+        return true;
+    rig.layoutStamp = GetTickCount64();
+    if (!result->layout || (request.upgrade && RigLimbScore(*result->layout) <= RigLimbScore(rig.layout)))
+        return true;
+    rig.layout = std::move(*result->layout);
+    rig.layoutValid = true;
+    rig.hierarchyStamp = rig.layoutStamp;
+    rig.poseFailures = 0;
+    rig.poseFailureSince = 0;
+    rig.prevLocalValid = false;
+    rig.smoothedValid = false;
+    rig.poseHistCount = 0;
+    rig.poseHistCursor = 0;
+    if (!request.upgrade || !RigMissingLimbs(rig.layout))
+        rig.upgradeAttempts = 0;
+    return true;
+}
+
+static bool QueueRigLayout(const RigLayoutRequest& request)
+{
+    {
+        std::lock_guard lock(g_rigLayoutMutex);
+        if (g_rigLayoutStop.load(std::memory_order_relaxed) || g_rigLayoutRequest)
+            return false;
+        g_rigLayoutRequest = request;
+    }
+    g_rigLayoutChanged.notify_one();
+    return true;
+}
+
 // High-resolution monotonic clock for pose timestamps. GetTickCount64 is far
 // too coarse (~15.6 ms) to interpolate a 30 Hz pose stream.
 static std::uint64_t SteadyMicros()
 {
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
+    return Perf::NowUs();
 }
 
 // Views only exist for streamed (nearby) players, and the dictionary key is
@@ -1016,6 +1179,8 @@ static void MatchViewsToEntities()
 
 static void PublishSnapshot()
 {
+    const Perf::Timer perf(Perf::Metric::SnapshotPublish);
+    const Perf::TraceSpan trace(Perf::TraceOp::SnapshotPublish, 1'000);
     auto snapshot = std::make_shared<Snapshot>();
     snapshot->sessionGeneration = sessionGeneration;
     snapshot->entities = entities;
@@ -1054,6 +1219,7 @@ static void PublishSnapshot()
     snapshot->poseScatterOk = poseScatterOkAcc;
     snapshot->poseScatterFail = poseScatterFailAcc;
     snapshot->poseFreshOk = poseFreshOkAcc;
+    Perf::RecordPoseSamples(static_cast<std::uint64_t>(poseScatterOkAcc) + poseScatterFailAcc, poseFailureCount);
     snapshot->stampMs = GetTickCount64();
     snapshot->stampUs = SteadyMicros();
     snapshot->sessionChangedMs = sessionChangedMs;
@@ -1082,8 +1248,24 @@ static void PublishSnapshot()
     snapshot->fallbackViewProjection = fallbackViewProjection;
     snapshot->fallbackViewProjectionValid = fallbackViewProjectionValid;
 
-    std::lock_guard<std::mutex> lock(g_snapshotMutex);
-    g_snapshot = std::move(snapshot);
+    const auto session = snapshot->sessionGeneration;
+    const bool live = snapshot->battleModel > 0x10000 && snapshot->battleEntities > 0x10000;
+    const auto mode = !live ? Perf::TraceMode::Inactive
+        : snapshot->inGameMap.fullscreenOpen ? Perf::TraceMode::FullMap : Perf::TraceMode::Gameplay;
+    std::uint64_t publishedUs = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_snapshotMutex);
+        g_snapshot = std::move(snapshot);
+        publishedUs = Perf::StartTimer();
+    }
+    Perf::SetTraceScene(session, mode);
+    static thread_local Perf::UpdateClock publication;
+    if (live && publishedUs != 0) {
+        Perf::RecordUpdate(publication, publishedUs, session,
+            Perf::Metric::SnapshotPublishGap, Perf::TraceOp::SnapshotGap, 20'000);
+    } else {
+        publication = {};
+    }
 }
 
 void Shutdown()
@@ -1091,10 +1273,12 @@ void Shutdown()
     StopCameraWorker();
     g_workerStop.store(true, std::memory_order_relaxed);
     g_worldWorkerStop.store(true, std::memory_order_relaxed);
+    StopRigLayoutWorker();
     if (g_workerThread.joinable())
         g_workerThread.join();
     if (g_worldWorkerThread.joinable())
         g_worldWorkerThread.join();
+    Perf::SetTraceScene(sessionGeneration.load(std::memory_order_relaxed), Perf::TraceMode::Inactive);
     HouseExport::Detach();
     KillHistory::Detach();
     g_publicIdBattle = 0;
@@ -1217,18 +1401,24 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     }
 
     DLOG("RobRunReader::Init: starting worker threads");
+    Perf::BeginReaderTrace();
+    StartRigLayoutWorker();
     g_workerStop.store(false, std::memory_order_relaxed);
     g_workerThread = std::thread([] {
         VeoxInstallSeTranslator();
+        Perf::SetTraceWorker(Perf::TraceWorker::Pose);
         DLOG("Worker thread started");
         std::uint64_t perfWinStartUs = SteadyMicros();
         HANDLE paceTimer = CreateWaitableTimerExW(
             nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         while (!g_workerStop.load(std::memory_order_relaxed)) {
             const std::uint64_t t0 = SteadyMicros();
+            const auto trace = Perf::TraceAt(t0);
             Update();
             const std::uint64_t tEnd = SteadyMicros();
             const std::uint64_t dt = (tEnd >= t0) ? (tEnd - t0) : 0;
+            Perf::TraceInterval(Perf::TraceOp::PosePass, trace, tEnd, 10'000);
+            Perf::Record(Perf::Metric::PoseWorker, dt);
             g_perfWorkerPasses.fetch_add(1, std::memory_order_relaxed);
             g_perfWorkerUs.fetch_add(dt, std::memory_order_relaxed);
             std::uint64_t prevMax = g_perfWorkerMaxUs.load(std::memory_order_relaxed);
@@ -1293,10 +1483,13 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     g_worldWorkerStop.store(false, std::memory_order_relaxed);
     g_worldWorkerThread = std::thread([] {
         VeoxInstallSeTranslator();
+        Perf::SetTraceWorker(Perf::TraceWorker::World);
         DLOG("World worker thread started");
         static int wwCount = 0;
+        Perf::UpdateClock worldUpdate;
         while (!g_worldWorkerStop.load(std::memory_order_relaxed)) {
             try {
+                const Perf::Timer perf(Perf::Metric::WorldWorker);
                 ++wwCount;
                 // Controlled partial MemProcFS cache expiry (paired with
                 // -norefresh): purely in-RAM invalidation with zero background
@@ -1318,18 +1511,31 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                     const auto battleUpdater = g_battleUpdater.load(std::memory_order_relaxed);
                     auto state = std::make_shared<RobRunWorld::State>();
                     const auto keyDoors = GetKeyDoorVisibility();
-                    const bool worldOk = RobRunWorld::Read(bm, be, *state, keyDoors.gold || keyDoors.purple, battleUpdater);
+                    const bool worldOk = Perf::Measure(Perf::Metric::WorldScan, [&] {
+                        const Perf::TraceSpan trace(Perf::TraceOp::WorldScan, 20'000);
+                        return RobRunWorld::Read(bm, be, *state, keyDoors.gold || keyDoors.purple,
+                            battleUpdater);
+                    });
                     if ((wwCount % 100) == 1)
                         DLOG("WorldWorker #%d: Read=%d entities=%zu gen=%llu",
                              wwCount, worldOk, state->entities.size(), (unsigned long long)gen);
                     if (worldOk) {
-                        std::lock_guard<std::mutex> lock(g_worldMutex);
-                        if (sessionGeneration == gen) {
-                            state->CarryKeyDoorHistory(*g_worldState);
-                            state->StabilizeDespawnTimers(*g_worldState);
-                            g_worldState = std::move(state);
-                            UpdateDynamicOccluders(g_worldState);
+                        std::uint64_t publishedUs = 0;
+                        {
+                            const Perf::TraceSpan trace(Perf::TraceOp::WorldPublish, 1'000);
+                            std::lock_guard<std::mutex> lock(g_worldMutex);
+                            if (sessionGeneration == gen) {
+                                state->CarryKeyDoorHistory(*g_worldState);
+                                state->StabilizeDespawnTimers(*g_worldState);
+                                g_worldState = std::move(state);
+                                UpdateDynamicOccluders(g_worldState);
+                                if (be > 0x10000)
+                                    publishedUs = Perf::StartTimer();
+                            }
                         }
+                        if (publishedUs != 0 && sessionGeneration == gen)
+                            Perf::RecordUpdate(worldUpdate, publishedUs, gen,
+                                Perf::Metric::WorldPublishInterval, Perf::TraceOp::WorldGap, 1'000'000);
                     }
                     if (be > 0x10000 && sessionGeneration == gen) {
                         const auto exportToken = HouseExport::ScanToken(bm, be);
@@ -1338,10 +1544,13 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                         const Vector3 localPosition = snapshot ? snapshot->localPosition : Vector3{};
                         const int webRange = WebRadar::RequestedWorkbenchRange();
                         const auto& world = ConfigInstance.World;
-                        const auto now = ((world.Enabled && world.HouseEsp) || webRange > 0)
-                            ? ReadBattleNowMs(be, false) : 0;
-                        const bool plotsOk = RobRunWorld::ReadPlots(be, localPosition, *plots, webRange, now,
-                            battleUpdater, bm);
+                        const bool plotsOk = Perf::Measure(Perf::Metric::PlotScan, [&] {
+                            const Perf::TraceSpan trace(Perf::TraceOp::PlotScan, 5'000);
+                            const auto now = ((world.Enabled && world.HouseEsp) || webRange > 0)
+                                ? ReadBattleNowMs(be, false) : 0;
+                            return RobRunWorld::ReadPlots(be, localPosition, *plots, webRange, now,
+                                battleUpdater, bm);
+                        });
                         std::shared_ptr<const RobRunWorld::PlotState> previousRadar;
                         {
                             std::lock_guard<std::mutex> lock(g_worldMutex);
@@ -1367,7 +1576,10 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                 }
                 if (bm > 0x10000 && sessionGeneration == gen) {
                     auto inv = std::make_shared<RobRunInventory::State>();
-                    RobRunInventory::Read(bm, lc, *inv, readCatalog.load());
+                    Perf::Measure(Perf::Metric::InventoryScan, [&] {
+                        const Perf::TraceSpan trace(Perf::TraceOp::InventoryScan, 5'000);
+                        RobRunInventory::Read(bm, lc, *inv, readCatalog.load());
+                    });
                     std::lock_guard<std::mutex> lock(g_worldMutex);
                     if (sessionGeneration == gen && cachedBattleModel == bm && cachedLocalCharacter == lc)
                         g_inventoryState = std::move(inv);
@@ -3760,8 +3972,7 @@ void ReadLootLabels(LootGridCache& grid)
         if (!scatter) return;
         for (std::size_t i = 0; i < updaters.size(); ++i) {
             if (updaters[i] > 0x10000)
-                VMMDLL_Scatter_PrepareEx(scatter, updaters[i], sizeof(fields[i]),
-                    reinterpret_cast<PBYTE>(&fields[i]), &bytesRead[i]);
+                TargetProcess.PrepareScatterRead(scatter, updaters[i], sizeof(fields[i]), &fields[i], &bytesRead[i]);
         }
         if (!TargetProcess.ExecuteScatterRead(scatter)) {
             ReportLootPreview("Could not read loot slots");
@@ -4000,8 +4211,11 @@ void UpdateLootPreview()
 }
 } // namespace
 
+static constexpr std::uint64_t kPoseViewTraceMinUs = 5'000;
+
 static void ReadInGameMapState()
 {
+    const Perf::TraceSpan trace(Perf::TraceOp::MapStateRead, kPoseViewTraceMinUs);
     const auto& rcfg = ConfigInstance.Radar;
     if (!rcfg.InGameMinimap && !rcfg.InGameFullMap) {
         inGameMapState = InGameMapState{};
@@ -4156,6 +4370,7 @@ static void ReadFastVehicles()
 
     const std::uint64_t now = GetTickCount64();
     if (g_fastVehMetaStamp == 0 || now - g_fastVehMetaStamp >= 500) {
+        const Perf::TraceSpan trace(Perf::TraceOp::VehicleMetadata, kPoseViewTraceMinUs);
         g_fastVehMetaStamp = now;
         g_fastVehMeta.clear();
 
@@ -4269,6 +4484,7 @@ static void ReadFastVehicles()
 
     std::vector<Vector3> positions(g_fastVehMeta.size());
     {
+        const Perf::TraceSpan trace(Perf::TraceOp::VehiclePositions, kPoseViewTraceMinUs);
         Memory::ScopedScatter sc(TargetProcess, /*cached=*/false);
         if (sc.handle) {
             for (std::size_t i = 0; i < g_fastVehMeta.size(); ++i) {
@@ -4402,6 +4618,7 @@ static HouseExport::Area ReadHouseExportArea(std::uintptr_t game, std::uintptr_t
 static void UpdateInternal()
 {
     const std::uint64_t tPassStart = SteadyMicros();
+    auto phaseTrace = Perf::TraceAt(tPassStart);
     std::uint64_t tRootsUs = 0, tViewsUs = 0, tP1Us = 0, tP2Us = 0, tP3Us = 0, tDetUs = 0, tP5Us = 0, tMatchUs = 0;
     int passRebuilds = 0;
     int passFallbacks = 0;
@@ -4801,24 +5018,29 @@ static void UpdateInternal()
 
     const std::uint64_t tAfterRoots = SteadyMicros();
     tRootsUs = tAfterRoots - tPassStart;
+    Perf::TraceInterval(Perf::TraceOp::PoseRoots, phaseTrace, tAfterRoots, 2'000);
+    phaseTrace = Perf::TraceAt(tAfterRoots);
 
     // Live in-game minimap / fullscreen ('M') map camera & rect state (~2 reads)
     // plus high-frequency vehicle scatter (~0.3 ms) for smooth map vehicles.
     ReadInGameMapState();
     ReadFastVehicles();
 
-    // Drop a stale updater when the scene changes; otherwise the view
-    // dictionary silently stays empty across a map transition.
-    if (cachedUpdater > 0x10000 &&
-        ReadPtr(cachedUpdater + rr::BattleEntitiesUpdater::_battleModel) != cachedBattleModel) {
-        cachedUpdater = 0;
-    }
-    if (!cachedUpdater) {
-        if (updaterRetryCountdown <= 0) {
-            cachedUpdater = FindUpdater(cachedGame, cachedBattleModel);
-            updaterRetryCountdown = cachedUpdater ? 0 : 15;
-        } else {
-            --updaterRetryCountdown;
+    {
+        const Perf::TraceSpan trace(Perf::TraceOp::ViewUpdater, kPoseViewTraceMinUs);
+        // Drop a stale updater when the scene changes so the view dictionary
+        // can be recovered after a map transition.
+        if (cachedUpdater > 0x10000 &&
+            ReadPtr(cachedUpdater + rr::BattleEntitiesUpdater::_battleModel) != cachedBattleModel) {
+            cachedUpdater = 0;
+        }
+        if (!cachedUpdater) {
+            if (updaterRetryCountdown <= 0) {
+                cachedUpdater = FindUpdater(cachedGame, cachedBattleModel);
+                updaterRetryCountdown = cachedUpdater ? 0 : 15;
+            } else {
+                --updaterRetryCountdown;
+            }
         }
     }
 
@@ -4830,6 +5052,7 @@ static void UpdateInternal()
         if (cachedUpdater > 0x10000 &&
             (viewRefreshStamp == 0 || viewNow - viewRefreshStamp >= 400))
         {
+            const Perf::TraceSpan trace(Perf::TraceOp::ViewDictionary, kPoseViewTraceMinUs);
             viewRefreshStamp = viewNow;
             const std::uintptr_t viewDictionary = ReadPtr(
                 cachedUpdater + rr::BattleEntitiesUpdater::_characterEntityViews);
@@ -4851,6 +5074,8 @@ static void UpdateInternal()
 
     const std::uint64_t tAfterViews = SteadyMicros();
     tViewsUs = tAfterViews - tAfterRoots;
+    Perf::TraceInterval(Perf::TraceOp::PoseViews, phaseTrace, tAfterViews, 2'000);
+    phaseTrace = Perf::TraceAt(tAfterViews);
 
     if (uiCount <= 3) DLOG("UpdateInternal #%d: pre-entity, battleModel=0x%llx, battleEntities=0x%llx",
         uiCount, (unsigned long long)cachedBattleModel, (unsigned long long)cachedBattleEntities);
@@ -5098,6 +5323,7 @@ static void UpdateInternal()
             : 0.0f;
         const float poseCullDist = (std::max)(espRange, aimRange) + 25.0f;
         const bool fullMapFastMode = g_fullMapFastMode.load(std::memory_order_relaxed);
+        const bool canQueueRig = !fullMapFastMode && CollectRigLayout();
 
         if (!fullMapFastMode)
         for (auto& w : work) {
@@ -5112,7 +5338,7 @@ static void UpdateInternal()
                 (viewIt != views.end()) ? viewIt->second : 0;
             auto rigIt = rigCache.find(w.entityId);
             if (rigIt != rigCache.end() && rigIt->second.layoutValid &&
-                rigIt->second.view == viewPtr)
+                (viewPtr == 0 || rigIt->second.view == viewPtr))
             {
                 if (haveLocalPos && !rigIt->second.lastSampledPos.IsZero() &&
                     Distance(rigIt->second.lastSampledPos, localPosition) > poseCullDist)
@@ -5128,6 +5354,8 @@ static void UpdateInternal()
 
         const std::uint64_t tAfterP1 = SteadyMicros();
         tP1Us = tAfterP1 - tAfterViews;
+        Perf::TraceInterval(Perf::TraceOp::PoseSetup, phaseTrace, tAfterP1, 2'000);
+        phaseTrace = Perf::TraceAt(tAfterP1);
 
         // ---------------------------------------------------------------
         // Phase 2: Chunked scatter-read of positions AND poses.
@@ -5189,17 +5417,18 @@ static void UpdateInternal()
 
         const std::uint64_t tAfterP2 = SteadyMicros();
         tP2Us = tAfterP2 - tAfterP1;
+        Perf::TraceInterval(Perf::TraceOp::PoseScatter, phaseTrace, tAfterP2, 2'000);
+        phaseTrace = Perf::TraceAt(tAfterP2);
 
         // ---------------------------------------------------------------
-        // Phase 3: Rig layout rebuilds and late pose collection.
-        // Layouts already valid had their pose read above; newly
-        // rebuilt layouts get a supplementary scatter.
-        // Budgeted to at most 1 layout build/upgrade per pass so a wave
-        // of spawns or refreshes can never stall the worker thread.
+        // Phase 3: validate cached layouts and queue slow discovery. Existing
+        // rigs keep using the current pose scatter while a layout is resolved.
         // ---------------------------------------------------------------
         const std::uint64_t now = GetTickCount64();
         std::vector<std::size_t> lateResolve;
-        int rebuildBudget = fullMapFastMode ? 0 : 3;
+        std::optional<RigLayoutRequest> nextRig;
+        std::uint64_t oldestAttemptMs = 0;
+        const auto rigSession = sessionGeneration.load(std::memory_order_relaxed);
 
         if (!fullMapFastMode)
         for (std::size_t wi = 0; wi < work.size(); ++wi) {
@@ -5212,152 +5441,56 @@ static void UpdateInternal()
                 continue;
 
             const auto viewIt = views.find(w.entityId);
-            const std::uintptr_t viewPtr =
-                (viewIt != views.end()) ? viewIt->second : 0;
-
+            const std::uintptr_t viewPtr = viewIt != views.end() ? viewIt->second : 0;
             auto& rig = rigCache[w.entityId];
-            if (rig.view != viewPtr) {
-                if (viewPtr == 0 && rig.layoutValid &&
-                    Skeleton::ValidateHierarchy(rig.layout, DmaReadFresh)) {
-                    // View momentarily missed in dictionary refresh while the
-                    // live transform hierarchy is still valid: keep drawing bones.
-                } else {
-                    rig.view = viewPtr;
-                    rig.layoutValid = false;
-                    rig.layoutStamp = 0;
-                    rig.upgradeAttempts = 0;
-                    rig.prevLocalValid = false;
+            const auto invalidateLayout = [&] {
+                rig.layoutValid = false;
+                rig.layoutStamp = 0;
+                rig.hierarchyStamp = 0;
+                rig.upgradeAttempts = 0;
+                w.needsPose = false;
+            };
+            // Brief view dictionary misses can still use a validated hierarchy.
+            // A different live view invalidates the old pose and any queued job.
+            if (rig.view != viewPtr && (viewPtr != 0 || !rig.layoutValid)) {
+                rig.view = viewPtr;
+                invalidateLayout();
+                rig.prevLocalValid = false;
+                rig.smoothedValid = false;
+                rig.poseHistCount = 0;
+                rig.poseHistCursor = 0;
+            }
+
+            if (rig.layoutValid && now - rig.hierarchyStamp >= 1500) {
+                rig.hierarchyStamp = now;
+                bool valid = false;
+                try {
+                    valid = Skeleton::ValidateHierarchy(rig.layout, DmaReadFresh);
+                } catch (...) {}
+                if (!valid)
+                    invalidateLayout();
+            }
+            if (!rig.layoutValid) {
+                if (rig.poseFailureSince == 0)
+                    rig.poseFailureSince = now;
+                if (now - rig.poseFailureSince >= 2500) {
+                    rig.bones.clear();
+                    rig.points = Skeleton::BonePoints{};
                     rig.smoothedValid = false;
+                    rig.smoothedWorldMatrices.clear();
                     rig.poseHistCount = 0;
                     rig.poseHistCursor = 0;
-                    // Keep last good bones on screen until the new layout finishes
-                    // rebuilding (or times out after 2.5s) instead of blinking out.
-                    if (viewPtr == 0) {
-                        if (rig.poseFailureSince == 0)
-                            rig.poseFailureSince = now;
-                        if (now - rig.poseFailureSince >= 2500) {
-                            rig.bones.clear();
-                            rig.points = Skeleton::BonePoints{};
-                            rig.smoothedWorldMatrices.clear();
-                        }
-                    }
                 }
             }
 
-            // Skeleton layout rebuild is wrapped in try/catch because the
-            // DMA reads through the entity view hierarchy can trigger AVs
-            // on some hardware setups. With /EHa this catch handles SEH.
-            try {
-            auto limbScore = [](const Skeleton::RigLayout& l) -> int {
-                int s = 0;
-                if (l.leftHip >= 0)       s += 4;
-                if (l.leftKnee >= 0)      s += 4;
-                if (l.leftFoot >= 0)      s += 2;
-                if (l.rightHip >= 0)      s += 4;
-                if (l.rightKnee >= 0)     s += 4;
-                if (l.rightFoot >= 0)     s += 2;
-                if (l.leftShoulder >= 0)  s += 2;
-                if (l.leftElbow >= 0)     s += 2;
-                if (l.leftHand >= 0)      s += 2;
-                if (l.rightShoulder >= 0) s += 2;
-                if (l.rightElbow >= 0)    s += 2;
-                if (l.rightHand >= 0)     s += 2;
-                return s;
-            };
-            auto layoutMissingLimbs = [](const Skeleton::RigLayout& l) -> bool {
-                return l.leftHip < 0 || l.rightHip < 0 ||
-                       l.leftKnee < 0 || l.rightKnee < 0 ||
-                       l.leftFoot < 0 || l.rightFoot < 0 ||
-                       l.leftShoulder < 0 || l.rightShoulder < 0 ||
-                       l.leftElbow < 0 || l.rightElbow < 0 ||
-                       l.leftHand < 0 || l.rightHand < 0;
-            };
-
-            auto buildBestLayout = [&](const Skeleton::ReadFn& readFn,
-                                       Skeleton::RigLayout& best) -> bool {
-                bool ok = Skeleton::BuildLayoutFromView(viewPtr, readFn, best);
-                if (!ok) {
-                    ok = Skeleton::BuildLayoutByName(viewPtr, readFn, best);
-                } else if (layoutMissingLimbs(best)) {
-                    Skeleton::RigLayout byName;
-                    if (Skeleton::BuildLayoutByName(viewPtr, readFn, byName) &&
-                        limbScore(byName) > limbScore(best)) {
-                        best = std::move(byName);
-                    }
-                }
-                return ok;
-            };
-
-            const bool incomplete = rig.layoutValid && layoutMissingLimbs(rig.layout) &&
-                rig.upgradeAttempts < 6;
-            const std::uint64_t upgradeIntervalMs =
-                (rig.upgradeAttempts == 0) ? 200 :
-                (rig.upgradeAttempts == 1) ? 400 : 800;
-            const std::uint64_t checkIntervalMs = incomplete ? upgradeIntervalMs : 1500;
-            if (rig.layoutValid && now - rig.layoutStamp >= checkIntervalMs) {
-                if (!Skeleton::ValidateHierarchy(rig.layout, DmaReadFresh)) {
-                    rig.layoutValid = false;
-                    rig.layoutStamp = 0;
-                    rig.upgradeAttempts = 0;
-                } else if (incomplete && viewPtr > 0x10000 && rebuildBudget > 0) {
-                    rig.layoutStamp = now;
-                    --rebuildBudget;
-                    ++passRebuilds;
-                    ++rig.upgradeAttempts;
-                    // Upgrade an incomplete layout using fresh DMA so newly
-                    // reallocated hierarchies under -norefresh never miss limbs.
-                    Skeleton::RigLayout candidate;
-                    const bool ok = buildBestLayout(DmaReadFresh, candidate);
-                    SwitchToThread();
-                    if (ok && limbScore(candidate) > limbScore(rig.layout)) {
-                        const bool sameBuf =
-                            candidate.matrices == rig.layout.matrices &&
-                            candidate.count == rig.layout.count;
-                        rig.layout = std::move(candidate);
-                        rig.poseHistCount = 0;
-                        rig.poseHistCursor = 0;
-                        rig.smoothedValid = false;
-                        if (!layoutMissingLimbs(rig.layout))
-                            rig.upgradeAttempts = 0;
-                        if (!sameBuf) w.needsPose = false;
-                    }
-                } else if (!incomplete) {
-                    rig.layoutStamp = now;
-                }
+            const bool upgrade = rig.layoutValid && rig.upgradeAttempts < 6 && RigMissingLimbs(rig.layout);
+            const std::uint64_t retryMs = rig.upgradeAttempts == 0 ? 200 : rig.upgradeAttempts == 1 ? 400 : 800;
+            if (canQueueRig && viewPtr > 0x10000 && (!rig.layoutValid || upgrade) &&
+                (rig.layoutStamp == 0 || now - rig.layoutStamp >= retryMs) &&
+                (!nextRig || rig.layoutStamp < oldestAttemptMs)) {
+                nextRig = RigLayoutRequest{ w.entityId, viewPtr, rigSession, now, upgrade };
+                oldestAttemptMs = rig.layoutStamp;
             }
-            const bool dueForRebuild = !rig.layoutValid && viewPtr > 0x10000 &&
-                rebuildBudget > 0 &&
-                (rig.layoutStamp == 0 || now - rig.layoutStamp >= 200);
-            if (dueForRebuild) {
-                rig.layoutStamp = now;
-                --rebuildBudget;
-                ++passRebuilds;
-                Skeleton::RigLayout candidate;
-                const bool ok = buildBestLayout(DmaReadFresh, candidate);
-                SwitchToThread();
-                if (ok) {
-                    rig.layout = std::move(candidate);
-                    rig.layoutValid = true;
-                    rig.poseFailures = 0;
-                    rig.poseFailureSince = 0;
-                    rig.smoothedValid = false;
-                    rig.poseHistCount = 0;
-                    rig.poseHistCursor = 0;
-                    rig.upgradeAttempts = 0;
-                } else {
-                    if (rig.poseFailureSince == 0)
-                        rig.poseFailureSince = now;
-                    if (now - rig.poseFailureSince >= 2500) {
-                        rig.bones.clear();
-                        rig.points = Skeleton::BonePoints{};
-                        rig.smoothedValid = false;
-                        rig.smoothedWorldMatrices.clear();
-                        rig.poseHistCount = 0;
-                        rig.poseHistCursor = 0;
-                    }
-                }
-            }
-            } catch (...) {}
 
             if (rig.layoutValid && !w.needsPose) {
                 const std::size_t sz = Skeleton::PoseDataSize(rig.layout);
@@ -5368,6 +5501,14 @@ static void UpdateInternal()
                 lateResolve.push_back(wi);
             }
         }
+        if (nextRig && QueueRigLayout(*nextRig)) {
+            auto& rig = rigCache.at(nextRig->entityId);
+            rig.layoutStamp = now;
+            if (nextRig->upgrade)
+                ++rig.upgradeAttempts;
+            ++passRebuilds;
+        }
+
 
         if (!lateResolve.empty()) {
             poseBuf.resize(poseTotal, 0);
@@ -5386,6 +5527,9 @@ static void UpdateInternal()
 
         const std::uint64_t tAfterP3 = SteadyMicros();
         tP3Us = tAfterP3 - tAfterP2;
+        Perf::TraceInterval(Perf::TraceOp::RigResolve, phaseTrace, tAfterP3, 2'000,
+            passRebuilds > 0 ? "queued" : nullptr);
+        phaseTrace = Perf::TraceAt(tAfterP3);
 
         // ---------------------------------------------------------------
         // Phase 5: Process poses, build entities, wall check.
@@ -5797,6 +5941,8 @@ static void UpdateInternal()
 
         const std::uint64_t tAfterDet = SteadyMicros();
         tDetUs = tAfterDet - tAfterP3;
+        Perf::TraceInterval(Perf::TraceOp::PoseDetails, phaseTrace, tAfterDet, 2'000);
+        phaseTrace = Perf::TraceAt(tAfterDet);
 
         // Hoist per-pass invariants outside the entity loop to avoid redundant
         // mutex locks, heap allocations, and matrix work when Chams are off.
@@ -6382,75 +6528,14 @@ static void UpdateInternal()
                             skipVehicles, visibilityBvh.ignoredTriangles.get());
                     };
 
-                    // Per-entity joint visibility cache (1 cm quantization) so shared
-                    // skeleton joints (elbows, shoulders, knees, pelvis) are traced once
-                    // instead of 2-4x across adjacent bone segments.
-                    struct JointVisEntry { int qx, qy, qz; bool vis; };
-                    thread_local std::vector<JointVisEntry> jointCache;
-                    jointCache.clear();
-                    auto evalJoint = [&](const Vector3& pt) -> bool {
-                        const int qx = static_cast<int>(std::lround(pt.x * 100.f));
-                        const int qy = static_cast<int>(std::lround(pt.y * 100.f));
-                        const int qz = static_cast<int>(std::lround(pt.z * 100.f));
-                        for (const auto& c : jointCache) {
-                            if (c.qx == qx && c.qy == qy && c.qz == qz)
-                                return c.vis;
-                        }
-                        const bool v = isVisible(pt);
-                        jointCache.push_back({ qx, qy, qz, v });
-                        return v;
-                    };
-
-                    const auto& bp = entity.bonePoints;
-                    const float maxBoneDist = entity.inVehicle ? 12.f : 4.5f;
-                    const Vector3 head = bp.hasHead && Skeleton::IsValidBone(bp.head, entity.position, maxBoneDist)
-                        ? bp.head
-                        : entity.position + Vector3(0.f, entity.inVehicle ? 1.20f : 1.69f, 0.f);
-                    entity.headVisible = evalJoint(head);
-                    bool anyVisible = entity.headVisible;
-
-                    bool sampledSegments = false;
-                    // Per-bone occlusion vischeck whenever VisRayCount >= 4 (default 8):
-                    // evaluates every bone segment individually with cached joint endpoints
-                    // and binary-search edge splits so only the peeking bone (e.g. forearm)
-                    // lights up as visible, smoothly expanding as more bones emerge.
-                    if (visRayCount >= 4 && !entity.bones.empty()) {
-                        const bool sampleMidpoint = (visRayCount > 6);
-                        for (auto& seg : entity.bones) {
-                            if (!Skeleton::IsValidBoneSegment(seg.a, seg.b, entity.position, maxBoneDist)) {
-                                seg.visible = false;
-                                seg.startsVisible = false;
-                                seg.visibilitySplits[0] = 1.f;
-                                seg.visibilitySplits[1] = 1.f;
-                                seg.visibleFraction = 0.f;
-                                continue;
-                            }
-                            const bool visA = evalJoint(seg.a);
-                            const bool visB = evalJoint(seg.b);
-                            Skeleton::SampleBoneVisibilityCached(seg, visA, visB, isVisible, sampleMidpoint);
-                            anyVisible |= seg.visible;
-                            sampledSegments = true;
-                        }
-                    }
-
-                    if (!sampledSegments) {
-                        // Ultra-low-cost 2-ray mode (or rigless fallback): head + chest only.
-                        const float chestHeight = entity.inVehicle ? 0.85f : 1.25f;
-                        const Vector3 chest = bp.hasChest && Skeleton::IsValidBone(bp.chest, entity.position, maxBoneDist)
-                            ? bp.chest
-                            : entity.position + Vector3(0.f, chestHeight, 0.f);
-                        const bool chestVisible = evalJoint(chest);
-                        anyVisible |= chestVisible;
-                        for (auto& seg : entity.bones) {
-                            seg.visible = anyVisible;
-                            seg.startsVisible = anyVisible;
-                            seg.visibilitySplits[0] = 1.f;
-                            seg.visibilitySplits[1] = 1.f;
-                            seg.visibleFraction = anyVisible ? 1.f : 0.f;
-                        }
-                    }
-
-                    entity.visible = anyVisible;
+                    const Perf::Timer perf(Perf::Metric::PoseVisibility);
+                    const Perf::TraceSpan trace(Perf::TraceOp::PoseVisibility, 500,
+                        entity.bones.empty() || visRayCount < 4 ? "head_chest"
+                            : visRayCount <= 6 ? "body_regions" : "per_bone");
+                    const auto visibility = Skeleton::SamplePoseVisibility(entity.bones, entity.bonePoints,
+                        entity.position, entity.inVehicle, visRayCount, isVisible);
+                    entity.headVisible = visibility.head;
+                    entity.visible = visibility.any;
                     entity.visibilityChecked = true;
                 }
             }
@@ -6495,6 +6580,7 @@ static void UpdateInternal()
         }
         const std::uint64_t tAfterP5 = SteadyMicros();
         tP5Us = tAfterP5 - tAfterDet;
+        Perf::TraceInterval(Perf::TraceOp::PoseCompose, phaseTrace, tAfterP5, 2'000);
     } else {
         if (++entityDictFailures >= 50) {
             cachedBattleEntities = 0;
@@ -6509,11 +6595,15 @@ static void UpdateInternal()
     if (viewsRefreshed)
     {
         const std::uint64_t tMatchStart = SteadyMicros();
+        const auto matchTrace = Perf::TraceAt(tMatchStart);
         viewsRefreshed = false;
         MatchViewsToEntities();
-        tMatchUs = SteadyMicros() - tMatchStart;
+        const auto tMatchEnd = SteadyMicros();
+        tMatchUs = tMatchEnd - tMatchStart;
+        Perf::TraceInterval(Perf::TraceOp::PoseViewMatch, matchTrace, tMatchEnd, 2'000);
     }
 
+    const Perf::TraceSpan finalize(Perf::TraceOp::PoseFinalize, 2'000);
     const std::uint64_t passNow = GetTickCount64();
 
     // Opportunistic manual Mem/TLB cache refresh under -norefresh:
@@ -6564,6 +6654,8 @@ static void UpdateInternal()
         }
         g_perfSkels.store(nearbyWithBones, std::memory_order_relaxed);
         g_perfLiving.store(nearbyLiving, std::memory_order_relaxed);
+        if (!g_fullMapFastMode.load(std::memory_order_relaxed))
+            Perf::RecordRigCoverage(nearbyLiving, nearbyWithBones);
         g_perfP1Us.fetch_add(tP1Us, std::memory_order_relaxed);
         g_perfP2Us.fetch_add(tP2Us, std::memory_order_relaxed);
         g_perfP3Us.fetch_add(tP3Us, std::memory_order_relaxed);
@@ -6726,16 +6818,31 @@ void Update()
         DLOG("Update #%d", updateCount);
 
     try {
-        TryLoadBvh(false);
+        {
+            const Perf::TraceSpan trace(Perf::TraceOp::BvhLoad, 2'000);
+            TryLoadBvh(false);
+        }
 
         UpdateInternal();
-        const auto battle = cachedBattleModel.load(std::memory_order_relaxed);
-        KillHistory::Observe(battle, g_battleUpdater.load(std::memory_order_relaxed),
-            g_publicIdBattle == battle ? g_localPublicId : 0, TargetProcess.GetPID());
-        RefreshTrackedAimKnock();
+        {
+            const Perf::TraceSpan trace(Perf::TraceOp::KillHistoryObserve, 2'000);
+            const auto battle = cachedBattleModel.load(std::memory_order_relaxed);
+            KillHistory::Observe(battle, g_battleUpdater.load(std::memory_order_relaxed),
+                g_publicIdBattle == battle ? g_localPublicId : 0, TargetProcess.GetPID());
+        }
+        {
+            const Perf::TraceSpan trace(Perf::TraceOp::TrackedAimRead, 2'000);
+            RefreshTrackedAimKnock();
+        }
         PublishSnapshot();
-        UpdateLootPreview();
-        UpdateGrenadePrediction();
+        {
+            const Perf::TraceSpan trace(Perf::TraceOp::LootPreview, 2'000);
+            UpdateLootPreview();
+        }
+        {
+            const Perf::TraceSpan trace(Perf::TraceOp::GrenadePreview, 2'000);
+            UpdateGrenadePrediction();
+        }
     } catch (const std::exception& e) {
         (void)e;
         DLOG("Update EXCEPTION #%d: %s", updateCount, e.what());
@@ -6822,6 +6929,7 @@ void SetTrackedAimEntity(int entityId) { g_trackedAimEntity.store(entityId, std:
 
 struct CameraStepResult {
     bool active = false;
+    bool freshSample = false;
     bool usedPhysical = false;
     bool changed = false;
 };
@@ -6861,6 +6969,7 @@ static CameraStepResult RefreshCameraStep()
                 snap.stampUs = SteadyMicros();
                 PublishNativeCamera(snap);
                 res.active = true;
+                res.freshSample = true;
                 res.usedPhysical = fast.usedPhysical;
                 res.changed = MatrixChanged(prev.view, fast.view);
                 return res;
@@ -6896,6 +7005,7 @@ static CameraStepResult RefreshCameraStep()
             g_freshCamera = managed;
         }
     }
+    const bool freshManaged = managed.valid;
     if (!managed.valid) {
         std::lock_guard<std::mutex> lock(g_freshCameraMutex);
         managed = g_freshCamera;
@@ -6927,6 +7037,7 @@ static CameraStepResult RefreshCameraStep()
     snap.stampUs = SteadyMicros();
     PublishNativeCamera(snap);
     res.active = native.valid || managed.valid;
+    res.freshSample = native.valid || freshManaged;
     res.usedPhysical = native.valid ? native.usedPhysical : managed.usedPhysical;
     res.changed = native.valid
         ? (!prev.valid || MatrixChanged(prev.view, native.view))
@@ -6954,12 +7065,17 @@ static void StartCameraWorker()
     g_cameraRunning.store(true, std::memory_order_release);
     g_cameraThread = std::thread([] {
         VeoxInstallSeTranslator();
+        Perf::SetTraceWorker(Perf::TraceWorker::Camera);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         HANDLE timer = CreateWaitableTimerExW(
             nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 
+        Perf::UpdateClock cameraUpdate;
         while (!g_cameraStop.load(std::memory_order_relaxed)) {
             const std::uint64_t tStart = SteadyMicros();
+            const auto trace = Perf::TraceAt(tStart);
+            const bool recording = Perf::Recording();
+            const auto cameraSession = recording ? sessionGeneration.load(std::memory_order_relaxed) : 0;
             CameraStepResult res{};
             try {
                 const std::uintptr_t fullMapPtr = g_liveFullMapVarPtr.load(std::memory_order_acquire);
@@ -6988,8 +7104,19 @@ static void StartCameraWorker()
             }
             const std::uint64_t tEnd = SteadyMicros();
             const std::uint64_t rttUs = (tEnd >= tStart) ? (tEnd - tStart) : 0;
+            Perf::TraceInterval(Perf::TraceOp::CameraRead, trace, tEnd, 5'000,
+                res.usedPhysical ? "physical" : res.freshSample ? "vmm" : "no_fresh_sample");
+            if (!recording || sessionGeneration.load(std::memory_order_relaxed) != cameraSession ||
+                cachedBattleModel.load(std::memory_order_relaxed) <= 0x10000 ||
+                cachedBattleEntities.load(std::memory_order_relaxed) <= 0x10000) {
+                cameraUpdate = {};
+            } else if (res.freshSample) {
+                Perf::RecordUpdate(cameraUpdate, tEnd, cameraSession,
+                    Perf::Metric::CameraUpdateInterval, Perf::TraceOp::CameraGap, 5'000);
+            }
 
             if (res.active) {
+                Perf::Record(Perf::Metric::CameraWorker, rttUs);
                 g_perfCamReads.fetch_add(1, std::memory_order_relaxed);
                 if (res.usedPhysical) g_perfCamPhys.fetch_add(1, std::memory_order_relaxed);
                 if (res.changed) g_perfCamChanges.fetch_add(1, std::memory_order_relaxed);
@@ -7065,9 +7192,11 @@ bool GetFreshCamera(RobRunCamera::CameraState& out)
     return out.valid;
 }
 
-bool GetViewProjection(Matrix4x4& out, int screenWidth, int screenHeight)
+enum class ProjectionSource { None, Native, Managed, Snapshot, Fallback };
+
+static ProjectionSource BuildViewProjection(Matrix4x4& out, int screenWidth, int screenHeight)
 {
-    if (screenWidth <= 0 || screenHeight <= 0) return false;
+    if (screenWidth <= 0 || screenHeight <= 0) return ProjectionSource::None;
 
     const NativeCameraSnapshot native = LoadNativeCamera();
     if (native.valid) {
@@ -7087,7 +7216,7 @@ bool GetViewProjection(Matrix4x4& out, int screenWidth, int screenHeight)
         }
         if (valid && (std::abs(combined.matrix[2][3]) > 0.001f || std::abs(combined.matrix[3][2]) > 0.001f)) {
             out = combined;
-            return true;
+            return ProjectionSource::Native;
         }
     }
 
@@ -7097,11 +7226,10 @@ bool GetViewProjection(Matrix4x4& out, int screenWidth, int screenHeight)
         std::lock_guard<std::mutex> lock(g_freshCameraMutex);
         camera = g_freshCamera;
     }
-    if (!camera.valid) {
-        if (!snapshot) return false;
+    const auto source = camera.valid ? ProjectionSource::Managed : ProjectionSource::Snapshot;
+    if (!camera.valid && snapshot)
         camera = snapshot->camera;
-    }
-    if (!camera.valid) return false;
+    if (!camera.valid) return ProjectionSource::None;
 
     // Prefer the game's actual UI/render aspect ratio (e.g. 2560x1440 -> 1.778)
     // over the overlay display aspect (e.g. 3440x1440 -> 2.389) so stretched
@@ -7115,7 +7243,12 @@ bool GetViewProjection(Matrix4x4& out, int screenWidth, int screenHeight)
                 aspect = gameAspect;
         }
     }
-    return RobRunCamera::BuildViewProjection(camera, aspect, out);
+    return RobRunCamera::BuildViewProjection(camera, aspect, out) ? source : ProjectionSource::None;
+}
+
+bool GetViewProjection(Matrix4x4& out, int screenWidth, int screenHeight)
+{
+    return BuildViewProjection(out, screenWidth, screenHeight) != ProjectionSource::None;
 }
 
 bool GetFallbackViewProjection(Matrix4x4& out)
@@ -7145,9 +7278,24 @@ void BeginRenderFrame(int screenWidth, int screenHeight)
     tl_frameValid = false;
     if (screenWidth <= 0 || screenHeight <= 0)
         return;
-    if (GetViewProjection(tl_frameVP, screenWidth, screenHeight) ||
-        GetFallbackViewProjection(tl_frameVP)) {
-        tl_frameValid = true;
+    auto source = BuildViewProjection(tl_frameVP, screenWidth, screenHeight);
+    if (source == ProjectionSource::None && GetFallbackViewProjection(tl_frameVP))
+        source = ProjectionSource::Fallback;
+    tl_frameValid = source != ProjectionSource::None;
+
+    const auto point = Perf::TraceAt();
+    if (point.us != 0) {
+        constexpr const char* names[] = { "none", "native", "managed", "snapshot", "fallback" };
+        static thread_local auto previousSource = ProjectionSource::None;
+        static thread_local std::uint64_t previousScene = 0;
+        static thread_local bool hasSource = false;
+        if (!hasSource || previousSource != source || previousScene != point.scene) {
+            Perf::TraceInterval(Perf::TraceOp::CameraSource, point, point.us, 0,
+                names[static_cast<std::size_t>(source)]);
+            previousSource = source;
+            previousScene = point.scene;
+            hasSource = true;
+        }
     }
 }
 

@@ -159,6 +159,49 @@ Ensure the following files reside in the working directory next to `VeoxDMA.exe`
 - `city_colliders.bvh` (Map collider geometry for line-of-sight verification)
 - `maps/` (Radar minimap textures: `looty_bay.png`, `hangar.png`, etc.)
 
+### Capture an ESP stall
+
+Close any running instance and launch the Release x64 build from its runtime directory in PowerShell.
+
+```powershell
+$env:VEOX_PERF = '1'
+$env:VEOX_PERF_TRACE = '1'
+try {
+    Start-Process -FilePath .\VeoxDMA.exe -WorkingDirectory (Get-Location).Path
+} finally {
+    Remove-Item Env:VEOX_PERF, Env:VEOX_PERF_TRACE
+}
+```
+
+Each launch warms up for 15 seconds and records one 60-second window. Keep the overlay open until
+`[PerfCapture] end` appears in `veox-diag.log` beside the executable. Note the game map,
+roughly how long after launch the pause happened, and whether player markers, world labels,
+or the whole overlay paused. For a smooth comparison, use the same build, map, frame cap,
+and ESP settings. The profiler is off by default.
+
+From the repository, analyze the captured log with PowerShell.
+
+```powershell
+$report = .\tools\perf\Analyze-PerfTrace.ps1 -Path 'C:\path\to\veox-diag.log' -Stream player
+$report | Select-Object File, Capture, Stream, Gaps, DroppedEvents, WatchdogRefreshes
+$report.Metrics | Format-Table
+$report.LongestGaps | Format-Table
+$report.Overlaps | Select-Object -First 10 | Format-Table
+$report.Context | Format-Table
+```
+
+The analyzer supports `player`, `camera`, `world`, and `overlay` streams. It reports
+elapsed time from capture start, renderer frame cap and present mode, and changes in the projection source.
+It warns when a capture is incomplete or dropped events. World updates normally run less frequently.
+Their timeline shows gaps of at least one second, while the summary measures all intervals.
+
+If sharing a capture, extract the timing lines to a separate file.
+
+```powershell
+Select-String -LiteralPath .\veox-diag.log -Pattern '\[PerfCapture\]|\[PerfTrace\]' |
+    ForEach-Object { $_.Line } | Set-Content .\veox-perf-share.log
+```
+
 ---
 
 ## Reference Documentation

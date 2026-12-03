@@ -248,8 +248,8 @@ public:
 	// background VMM refreshes never stall the FPGA bus unexpectedly.
 	void RefreshMemCachePartial() const;
 	void RefreshTlbCachePartial() const;
-	void RefreshAllCaches() const;
-	void RefreshProcessesFast() const;
+	void RefreshAllCaches(const char* reason) const;
+	void RefreshProcessesFast(const char* reason) const;
 
 	/**
 	* brief Reads memory from the process using a template

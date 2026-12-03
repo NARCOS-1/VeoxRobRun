@@ -339,7 +339,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Off-Screen Distance", 1, 0 },
 	{ "Hide Teammates", 1, 0 }, { "Team Handling", 1, 0 }, { "Teammate Box", 1, 0 },
 	{ "Teammate Bones", 1, 0 }, { "Teammate Color", 1, 0 }, { "Mark Players as Team", 1, 0 },
-	{ "Hidden Player ESP", 1, 0 }, { "Box ESP", 1, 0 },
+	{ "Box ESP", 1, 0 },
 	{ "Distance", 1, 0 }, { "Snaplines", 1, 0 }, { "Snapline Origin", 1, 0 },
 	{ "Player Aim Lines", 1, 0 }, { "Aim Line Length", 1, 0 },
 	{ "Aim Lines: Criminals", 1, 0 }, { "Aim Lines: Police", 1, 0 }, { "Aim Lines: Civilians", 1, 0 },
@@ -2345,7 +2345,6 @@ void DrawVisualsEsp()
 		BeginCard("Player ESP", IconKind::Visuals, kCardW, 0.f, false, nullptr, true);
 		ToggleRow("Enable Player ESP", &ConfigInstance.Player.EspEnabled);
 		SliderIntRow("Font Size##plr", &ConfigInstance.Player.FontSize, 1, 24, " px");
-		ToggleRow("Hidden Player ESP", &ConfigInstance.Player.HiddenPlayerEsp);
 		ColorToggleRow("Box ESP", &ConfigInstance.Player.BoxEsp, ConfigInstance.Player.BoxColour);
 		ColorToggleRow("Distance", &ConfigInstance.Player.Distance, ConfigInstance.Player.DistanceColour);
 		ColorToggleRow("Snaplines", &ConfigInstance.Player.Snaplines, ConfigInstance.Player.SnaplineColour);

@@ -184,7 +184,6 @@ public:
 		return static_cast<int>(ManualTeammates.size() + ManualTeammateEntities.size() + ManualTeammateNames.size());
 	}
 
-	bool HiddenPlayerEsp = true;
 	float HiddenAlpha = 0.35f;
 	float VisMaxDistance = 150.0f;
 	int VisRayCount = 8;

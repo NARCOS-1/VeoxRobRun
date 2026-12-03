@@ -274,7 +274,6 @@ json SerializePlayer(const PlayerConfig& c)
 		for (const auto& nm : c.ManualTeammateNames) nameArr.push_back(nm);
 		s[LIT("ManualTeammateNames")] = nameArr;
 	}
-	s[LIT("HiddenPlayerEsp")] = c.HiddenPlayerEsp;
 	s[LIT("HeadDot")] = c.HeadDot;
 	s[LIT("HeadDotRadius")] = c.HeadDotRadius;
 	WriteColour(s, LIT("HeadDotColour"), c.HeadDotColour);
@@ -416,7 +415,6 @@ void DeserializePlayer(PlayerConfig& c, const json& j)
 		std::lock_guard<std::mutex> lock(PlayerConfig::TeamMutex());
 		c.ManualTeammateNames = std::move(parsedNames);
 	}
-	c.HiddenPlayerEsp = s.value(LIT("HiddenPlayerEsp"), c.HiddenPlayerEsp);
 	c.HeadDot = s.value(LIT("HeadDot"), c.HeadDot);
 	c.HeadDotRadius = s.value(LIT("HeadDotRadius"), c.HeadDotRadius);
 	ReadColourStrict(j, name, LIT("HeadDotColour"), c.HeadDotColour);

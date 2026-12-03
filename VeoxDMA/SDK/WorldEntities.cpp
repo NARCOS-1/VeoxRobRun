@@ -2629,20 +2629,6 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
         }
     }
 
-    // --- Hidden players (cupboards / trash cans) ----------------------------
-    {
-        std::vector<RobRunMemory::DictEntry> entries;
-        if (ReadCollection(world, rr::WorldEntitiesModel::HideObjects, entries)) {
-            for (const auto& entry : entries) {
-                if (entry.value <= 0x10000) continue;
-                const int eid = RobRunMemory::ReadInt32(
-                    entry.value + rr::HideObjectModel::EntityId);
-                if (eid >= 0)
-                    out.hiddenEntityIds.insert(eid);
-            }
-        }
-    }
-
     static int readCount = 0;
     if ((++readCount % 50) == 1)
         DLOG("WorldRead #%d: world=0x%llx entities=%zu (cont=%d loot=%d veh=%d gren=%d)",

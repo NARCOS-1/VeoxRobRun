@@ -1166,9 +1166,6 @@ void DrawPlayers()
 		if (pcfg.ShowKnockedOutTag && ent.isKnockedOut) stateSegs.push_back({ "[KO]", stateCol });
 		if (pcfg.ShowSurrenderedTag && ent.isSurrendered) stateSegs.push_back({ "[SUR]", stateCol });
 		if (pcfg.ShowHandcuffedTag && ent.isHandcuffed) stateSegs.push_back({ "[HC]", stateCol });
-		if (pcfg.HiddenPlayerEsp && snapshot->world &&
-			snapshot->world->hiddenEntityIds.count(ent.entityId))
-			stateSegs.push_back({ "[HIDING]", IM_COL32(255, 165, 0, 255) });
 		if (pcfg.ShowRole)
 		{
 			ImU32 roleTextCol = roleCol;

@@ -8,30 +8,28 @@
 #include <chrono>
 #include <filesystem>
 #include <vector>
-Memory::Memory()
+Memory::Memory() = default;
+
+bool Memory::LoadRuntime()
 {
+	if (modules.VMM && modules.FTD3XX && modules.LEECHCORE)
+		return true;
+
 	LOG("loading libraries...\n");
-	modules.VMM = LoadLibraryA("vmm.dll");
-	modules.FTD3XX = LoadLibraryA("FTD3XX.dll");
-	modules.LEECHCORE = LoadLibraryA("leechcore.dll");
+	if (!modules.VMM) modules.VMM = LoadLibraryA("vmm.dll");
+	if (!modules.FTD3XX) modules.FTD3XX = LoadLibraryA("FTD3XX.dll");
+	if (!modules.LEECHCORE) modules.LEECHCORE = LoadLibraryA("leechcore.dll");
 
 	if (!modules.VMM || !modules.FTD3XX || !modules.LEECHCORE)
 	{
-		LOG("vmm: %p\n", modules.VMM);
-		LOG("ftd: %p\n", modules.FTD3XX);
-		LOG("leech: %p\n", modules.LEECHCORE);
-		// A DebugBreak here looks like a freeze/crash with no explanation.
-		// Fail loudly instead: the runtime DLLs must be beside the exe.
-		MessageBoxA(nullptr,
-			"Required DMA libraries were not found next to VeoxDMA.exe.\n\n"
-			"Place vmm.dll, leechcore.dll and FTD3XX.dll in the same folder "
-			"as VeoxDMA.exe.",
-			"VeoxDMA - Missing Runtime",
-			MB_OK | MB_ICONERROR | MB_TOPMOST);
-		ExitProcess(1);
+		LOG("vmm: %p\n", static_cast<void*>(modules.VMM));
+		LOG("ftd: %p\n", static_cast<void*>(modules.FTD3XX));
+		LOG("leech: %p\n", static_cast<void*>(modules.LEECHCORE));
+		return false;
 	}
 
 	LOG("Successfully loaded libraries!\n");
+	return true;
 }
 
 Memory::~Memory()
@@ -39,11 +37,9 @@ Memory::~Memory()
 	// Init() closes the handle on some failure paths; never close a stale one
 	// again here (VMMDLL_Close on a freed handle is a use-after-free).
 	this->lcHandle.store(nullptr, std::memory_order_release);
-	if (this->vHandle)
-	{
-		VMMDLL_Close(this->vHandle);
-		this->vHandle = nullptr;
-	}
+	VMM_HANDLE vh = this->vHandle.exchange(nullptr, std::memory_order_acq_rel);
+	if (vh)
+		VMMDLL_Close(vh);
 	DMA_INITIALIZED.store(false, std::memory_order_release);
 	PROCESS_INITIALIZED.store(false, std::memory_order_release);
 }
@@ -62,8 +58,8 @@ void Memory::ResetProcess()
 		current_process = CurrentProcessInformation{};
 		Modules.clear();
 	}
-	if (this->vHandle)
-		VMMDLL_ConfigSet(this->vHandle, VMMDLL_OPT_REFRESH_ALL, 1);
+	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire))
+		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_ALL, 1);
 }
 
 bool Memory::DumpMemoryMap(bool debug)
@@ -184,10 +180,14 @@ bool Memory::SetFPGA()
 
 bool Memory::Init(std::string process_name, bool memMap, bool debug)
 {
+	if (!LoadRuntime())
+		return false;
+
 	if (!DMA_INITIALIZED.load(std::memory_order_acquire))
 	{
-		LOG("inizializing...\n");
+		LOG("initializing...\n");
 		bool vmmReady = false;
+		VMM_HANDLE openedHandle = nullptr;
 		for (int attempt = 0; attempt < 2 && !vmmReady; ++attempt)
 		{
 			// -norefresh disables MemProcFS's automatic background refresh thread
@@ -216,19 +216,19 @@ bool Memory::Init(std::string process_name, bool memMap, bool debug)
 					path = (temp_path / "mmap.txt").string();
 					bool dumped = s_mmapDumpedThisRun && std::filesystem::exists(path, ec);
 					if (!dumped) {
-						LOG("dumping memory map to file...\n");
+						LOG("saving memory map to file...\n");
 						dumped = this->DumpMemoryMap(debug);
 						if (dumped)
 							s_mmapDumpedThisRun = true;
 					}
 					if (!dumped)
 					{
-						LOG("[!] ERROR: Could not dump memory map!\n");
+						LOG("[!] ERROR: Could not save memory map!\n");
 						LOG("Defaulting to no memory map!\n");
 					}
 					else
 					{
-						LOG("Dumped memory map!\n");
+						LOG("Saved memory map!\n");
 
 						//Add the memory map to the arguments and increase arg count.
 						args[argc++] = (LPSTR)"-memmap";
@@ -236,8 +236,8 @@ bool Memory::Init(std::string process_name, bool memMap, bool debug)
 					}
 				}
 			}
-			this->vHandle = VMMDLL_Initialize(argc, args);
-			vmmReady = (this->vHandle != nullptr);
+			openedHandle = VMMDLL_Initialize(argc, args);
+			vmmReady = (openedHandle != nullptr);
 			if (!vmmReady && memMap)
 			{
 				memMap = false;
@@ -250,12 +250,13 @@ bool Memory::Init(std::string process_name, bool memMap, bool debug)
 			LOG("[!] Initialization failed! Is the DMA in use or disconnected?\n");
 			return false;
 		}
+		this->vHandle.store(openedHandle, std::memory_order_release);
 
 		ULONG64 FPGA_ID = 0, DEVICE_ID = 0, lcVal = 0;
 
-		VMMDLL_ConfigGet(this->vHandle, LC_OPT_FPGA_FPGA_ID, &FPGA_ID);
-		VMMDLL_ConfigGet(this->vHandle, LC_OPT_FPGA_DEVICE_ID, &DEVICE_ID);
-		if (VMMDLL_ConfigGet(this->vHandle, VMMDLL_OPT_CORE_LEECHCORE_HANDLE, &lcVal) && lcVal)
+		VMMDLL_ConfigGet(openedHandle, LC_OPT_FPGA_FPGA_ID, &FPGA_ID);
+		VMMDLL_ConfigGet(openedHandle, LC_OPT_FPGA_DEVICE_ID, &DEVICE_ID);
+		if (VMMDLL_ConfigGet(openedHandle, VMMDLL_OPT_CORE_LEECHCORE_HANDLE, &lcVal) && lcVal)
 			this->lcHandle.store(reinterpret_cast<HANDLE>(lcVal), std::memory_order_release);
 
 		LOG("FPGA ID: %llu\n", FPGA_ID);
@@ -268,8 +269,8 @@ bool Memory::Init(std::string process_name, bool memMap, bool debug)
 		{
 			LOG("[!] Could not set FPGA!\n");
 			this->lcHandle.store(nullptr, std::memory_order_release);
-			VMMDLL_Close(this->vHandle);
-			this->vHandle = nullptr;
+			this->vHandle.store(nullptr, std::memory_order_release);
+			VMMDLL_Close(openedHandle);
 			return false;
 		}
 
@@ -943,15 +944,16 @@ bool Memory::IsMemWriteMasterEnabled()
 
 bool Memory::WriteRestore(uintptr_t address, void* buffer, size_t size) const
 {
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
 	const int pid = this->GetPID();
-	if (!this->vHandle || pid <= 0 || !buffer || !size)
+	if (!vh || pid <= 0 || !buffer || !size || size > MAXDWORD)
 		return false;
 	if (!(address > 0x2000000 && address < 0x7FFFFFFFFFFF))
 		return false;
-	if (!VMMDLL_MemWrite(this->vHandle, pid, address, (PBYTE)buffer, size))
+	if (!VMMDLL_MemWrite(vh, pid, address, static_cast<PBYTE>(buffer), static_cast<DWORD>(size)))
 	{
 		if (ShouldLogWriteFailure())
-			LOG("[!] Failed to write Memory at 0x%p (further failures suppressed)\n", address);
+			LOG("[!] Failed to write Memory at 0x%p (further failures suppressed)\n", reinterpret_cast<void*>(address));
 		return false;
 	}
 	return true;
@@ -959,14 +961,15 @@ bool Memory::WriteRestore(uintptr_t address, void* buffer, size_t size) const
 
 bool Memory::WriteRestore(uintptr_t address, void* buffer, size_t size, int pid) const
 {
-	if (!this->vHandle || pid == 0 || !buffer || !size)
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
+	if (!vh || pid == 0 || !buffer || !size || size > MAXDWORD)
 		return false;
 	if (!(address > 0x2000000 && address < 0x7FFFFFFFFFFF))
 		return false;
-	if (!VMMDLL_MemWrite(this->vHandle, pid, address, (PBYTE)buffer, size))
+	if (!VMMDLL_MemWrite(vh, pid, address, static_cast<PBYTE>(buffer), static_cast<DWORD>(size)))
 	{
 		if (ShouldLogWriteFailure())
-			LOG("[!] Failed to write Memory at 0x%p (further failures suppressed)\n", address);
+			LOG("[!] Failed to write Memory at 0x%p (further failures suppressed)\n", reinterpret_cast<void*>(address));
 		return false;
 	}
 	return true;
@@ -988,10 +991,11 @@ bool Memory::Write(uintptr_t address, void* buffer, size_t size, int pid) const
 
 bool Memory::Read(uintptr_t address, void* buffer, size_t size) const
 {
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
 	const int pid = this->GetPID();
-	if (!this->vHandle || pid <= 0)
+	if (!vh || pid <= 0)
 		return false;
-	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF) || !buffer || !size)
+	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF) || !buffer || !size || size > MAXDWORD)
 		return false;
 	// Hot path: failures are expected while scanning/resolving, so do not log
 	// here. Console I/O from thousands of reads stalls the caller badly.
@@ -999,20 +1003,21 @@ bool Memory::Read(uintptr_t address, void* buffer, size_t size) const
 	// controlled partial refreshes keep cached pages bounded without
 	// background FPGA stalls, and callers that need live values use ReadFresh.
 	DWORD cbRead = 0;
-	if (!VMMDLL_MemReadEx(this->vHandle, pid, address,
-		(PBYTE)buffer, size, &cbRead, 0))
+	if (!VMMDLL_MemReadEx(vh, pid, address,
+		static_cast<PBYTE>(buffer), static_cast<DWORD>(size), &cbRead, 0))
 		return false;
 	return cbRead == static_cast<DWORD>(size);
 }
 
 bool Memory::Read(uintptr_t address, void* buffer, size_t size, int pid) const
 {
-	if (!this->vHandle || pid == 0)
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
+	if (!vh || pid == 0)
 		return false;
-	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF) || !buffer || !size)
+	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF) || !buffer || !size || size > MAXDWORD)
 		return false;
 	DWORD cbRead = 0;
-	if (!VMMDLL_MemReadEx(this->vHandle, pid, address, (PBYTE)buffer, size,
+	if (!VMMDLL_MemReadEx(vh, pid, address, static_cast<PBYTE>(buffer), static_cast<DWORD>(size),
 		&cbRead, 0))
 		return false;
 	return cbRead == static_cast<DWORD>(size);
@@ -1031,26 +1036,28 @@ namespace {
 
 bool Memory::ReadFresh(uintptr_t address, void* buffer, size_t size) const
 {
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
 	const int pid = this->GetPID();
-	if (!this->vHandle || pid <= 0)
+	if (!vh || pid <= 0)
 		return false;
-	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF) || !buffer || !size)
+	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF) || !buffer || !size || size > MAXDWORD)
 		return false;
 	DWORD cbRead = 0;
-	if (!VMMDLL_MemReadEx(this->vHandle, pid, address,
-		(PBYTE)buffer, size, &cbRead, kFreshReadFlags))
+	if (!VMMDLL_MemReadEx(vh, pid, address,
+		static_cast<PBYTE>(buffer), static_cast<DWORD>(size), &cbRead, kFreshReadFlags))
 		return false;
 	return cbRead == static_cast<DWORD>(size);
 }
 
 bool Memory::ReadFresh(uintptr_t address, void* buffer, size_t size, int pid) const
 {
-	if (!this->vHandle || pid == 0)
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
+	if (!vh || pid == 0)
 		return false;
-	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF) || !buffer || !size)
+	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF) || !buffer || !size || size > MAXDWORD)
 		return false;
 	DWORD cbRead = 0;
-	if (!VMMDLL_MemReadEx(this->vHandle, pid, address, (PBYTE)buffer, size,
+	if (!VMMDLL_MemReadEx(vh, pid, address, static_cast<PBYTE>(buffer), static_cast<DWORD>(size),
 		&cbRead, kFreshReadFlags))
 		return false;
 	return cbRead == static_cast<DWORD>(size);
@@ -1059,11 +1066,12 @@ bool Memory::ReadFresh(uintptr_t address, void* buffer, size_t size, int pid) co
 bool Memory::VirtToPhys(uintptr_t va, uint64_t& pa) const
 {
 	pa = 0;
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
 	const int pid = this->GetPID();
-	if (!this->vHandle || pid <= 0 || !(va > 0x10000 && va < 0x7FFFFFFFFFFF))
+	if (!vh || pid <= 0 || !(va > 0x10000 && va < 0x7FFFFFFFFFFF))
 		return false;
 	ULONG64 resolved = 0;
-	if (!VMMDLL_MemVirt2Phys(this->vHandle, pid, va, &resolved) || !resolved)
+	if (!VMMDLL_MemVirt2Phys(vh, pid, va, &resolved) || !resolved)
 		return false;
 	pa = static_cast<uint64_t>(resolved);
 	return true;
@@ -1071,7 +1079,7 @@ bool Memory::VirtToPhys(uintptr_t va, uint64_t& pa) const
 
 bool Memory::ReadPhysicalFast(uint64_t pa, void* buffer, size_t size) const
 {
-	if (!pa || !buffer || !size)
+	if (!pa || !buffer || !size || size > MAXDWORD)
 		return false;
 	// A single VirtToPhys translation is only valid within one 4 KB page;
 	// crossing a page boundary could read unrelated physical memory.
@@ -1080,10 +1088,11 @@ bool Memory::ReadPhysicalFast(uint64_t pa, void* buffer, size_t size) const
 	HANDLE lc = this->lcHandle.load(std::memory_order_acquire);
 	if (lc)
 		return LcRead(lc, pa, static_cast<DWORD>(size), static_cast<PBYTE>(buffer)) != 0;
-	if (!this->vHandle)
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
+	if (!vh)
 		return false;
 	DWORD cbRead = 0;
-	if (!VMMDLL_MemReadEx(this->vHandle, static_cast<DWORD>(-1), pa,
+	if (!VMMDLL_MemReadEx(vh, static_cast<DWORD>(-1), pa,
 		static_cast<PBYTE>(buffer), static_cast<DWORD>(size), &cbRead, kFreshReadFlags))
 		return false;
 	return cbRead == static_cast<DWORD>(size);
@@ -1091,21 +1100,22 @@ bool Memory::ReadPhysicalFast(uint64_t pa, void* buffer, size_t size) const
 
 void Memory::RefreshMemCachePartial() const
 {
-	if (this->vHandle)
-		VMMDLL_ConfigSet(this->vHandle, VMMDLL_OPT_REFRESH_FREQ_MEM_PARTIAL, 1);
+	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire))
+		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_MEM_PARTIAL, 1);
 }
 
 void Memory::RefreshTlbCachePartial() const
 {
-	if (this->vHandle)
-		VMMDLL_ConfigSet(this->vHandle, VMMDLL_OPT_REFRESH_FREQ_TLB_PARTIAL, 1);
+	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire))
+		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_TLB_PARTIAL, 1);
 }
 
 void Memory::RefreshAllCaches() const
 {
-	if (!this->vHandle) return;
-	VMMDLL_ConfigSet(this->vHandle, VMMDLL_OPT_REFRESH_FREQ_MEM, 1);
-	VMMDLL_ConfigSet(this->vHandle, VMMDLL_OPT_REFRESH_FREQ_TLB, 1);
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
+	if (!vh) return;
+	VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_MEM, 1);
+	VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_TLB, 1);
 }
 
 void Memory::RefreshProcessesFast() const
@@ -1114,16 +1124,17 @@ void Memory::RefreshProcessesFast() const
 	// kernel process-list pages unless MEM + TLB caches are flushed too.
 	// REFRESH_ALL flushes memory, TLB, and process lists together. Only called
 	// during attach/reattach or when the reader has no live updating entities.
-	if (this->vHandle)
-		VMMDLL_ConfigSet(this->vHandle, VMMDLL_OPT_REFRESH_ALL, 1);
+	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire))
+		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_ALL, 1);
 }
 
 VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle()
 {
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
 	const int pid = this->GetPID();
-	if (!this->vHandle || pid <= 0)
+	if (!vh || pid <= 0)
 		return nullptr;
-	VMMDLL_SCATTER_HANDLE ScatterHandle = VMMDLL_Scatter_Initialize(this->vHandle, pid, kFreshReadFlags);
+	VMMDLL_SCATTER_HANDLE ScatterHandle = VMMDLL_Scatter_Initialize(vh, pid, kFreshReadFlags);
 	if (!ScatterHandle)
 		LOG("[!] Failed to create scatter handle\n");
 	return ScatterHandle;
@@ -1131,9 +1142,10 @@ VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle()
 
 VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle(int pid)
 {
-	if (!this->vHandle || pid == 0)
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
+	if (!vh || pid == 0)
 		return nullptr;
-	VMMDLL_SCATTER_HANDLE ScatterHandle = VMMDLL_Scatter_Initialize(this->vHandle, pid, kFreshReadFlags);
+	VMMDLL_SCATTER_HANDLE ScatterHandle = VMMDLL_Scatter_Initialize(vh, pid, kFreshReadFlags);
 	if (!ScatterHandle)
 		LOG("[!] Failed to create scatter handle\n");
 	return ScatterHandle;
@@ -1162,15 +1174,14 @@ void Memory::PrepareScatterRead(VMMDLL_SCATTER_HANDLE handle, uint64_t address, 
 
 bool Memory::AddScatterWriteRequest(VMMDLL_SCATTER_HANDLE handle, uint64_t address, void* buffer, size_t size)
 {
-	if (!handle || !buffer || !size)
+	if (!handle || !buffer || !size || size > MAXDWORD)
 		return false;
 	if (!IsMemWriteMasterEnabled())
 		return false;
 	if (!(address > 0x2000000 && address < 0x7FFFFFFFFFFF))
 		return false;
-	if (!VMMDLL_Scatter_PrepareWrite(handle, address, (PBYTE)buffer, size))
+	if (!VMMDLL_Scatter_PrepareWrite(handle, address, static_cast<PBYTE>(buffer), static_cast<DWORD>(size)))
 	{
-		//LOG("[!] Failed to prepare scatter write at 0x%p\n", address);
 		return false;
 	}
 	return true;
@@ -1237,10 +1248,11 @@ bool Memory::ExecuteWriteScatter(VMMDLL_SCATTER_HANDLE handle, int pid)
 
 VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandleCached()
 {
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
 	const int pid = this->GetPID();
-	if (!this->vHandle || pid <= 0)
+	if (!vh || pid <= 0)
 		return nullptr;
-	VMMDLL_SCATTER_HANDLE h = VMMDLL_Scatter_Initialize(this->vHandle, pid, 0);
+	VMMDLL_SCATTER_HANDLE h = VMMDLL_Scatter_Initialize(vh, pid, 0);
 	if (!h)
 		LOG("[!] Failed to create cached scatter handle\n");
 	return h;
@@ -1248,9 +1260,10 @@ VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandleCached()
 
 VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandleCached(int pid)
 {
-	if (!this->vHandle || pid == 0)
+	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
+	if (!vh || pid == 0)
 		return nullptr;
-	VMMDLL_SCATTER_HANDLE h = VMMDLL_Scatter_Initialize(this->vHandle, pid, 0);
+	VMMDLL_SCATTER_HANDLE h = VMMDLL_Scatter_Initialize(vh, pid, 0);
 	if (!h)
 		LOG("[!] Failed to create cached scatter handle\n");
 	return h;

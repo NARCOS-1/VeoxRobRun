@@ -1,0 +1,5 @@
+#include "VeoxFontsRes.h"
+
+IDR_FONT_INTER_BOLD    RCDATA "fonts\\inter_bold.ttf"
+IDR_FONT_INTER_MEDIUM  RCDATA "fonts\\inter_medium.ttf"
+IDR_FONT_ICOMOON       RCDATA "fonts\\icomoon.ttf"

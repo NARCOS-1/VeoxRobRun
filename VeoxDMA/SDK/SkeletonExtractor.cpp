@@ -488,9 +488,11 @@ static void ReadNamedBones(int count, int root,
     }
     if (indices.empty()) return;
 
-    // Batch all ~200 bone name reads into 3 scatter transactions (~1 ms total)
-    // instead of ~600 sequential DMA reads (~250 ms) that would stall the worker.
-    Memory::ScopedScatter sc(TargetProcess, /*cached=*/true);
+    // Batch all ~200 bone name reads into 3 uncached scatter transactions (~1-2 ms
+    // total). Runs only on layout build/upgrade (never per frame); uncached reads
+    // prevent stale -norefresh pages from dropping limb names after hierarchy
+    // reallocations (weapon swaps, reloads, armor changes).
+    Memory::ScopedScatter sc(TargetProcess);
     if (!sc.handle) {
         outNamed.reserve(indices.size());
         for (int b : indices) {
@@ -505,7 +507,7 @@ static void ReadNamedBones(int count, int root,
     std::vector<U> gos(n, 0);
     for (std::size_t i = 0; i < n; ++i)
         TargetProcess.AddScatterReadRequest(sc, transforms[indices[i]] + s_goOffset, &gos[i], sizeof(U));
-    TargetProcess.ExecuteScatterReadCached(sc);
+    TargetProcess.ExecuteReadScatter(sc);
     SwitchToThread();
 
     std::vector<U> nps(n, 0);
@@ -517,7 +519,7 @@ static void ReadNamedBones(int count, int root,
         }
     }
     if (npReqs == 0) return;
-    TargetProcess.ExecuteScatterReadCached(sc);
+    TargetProcess.ExecuteReadScatter(sc);
     SwitchToThread();
 
     struct NameBuf { char s[48]{}; };
@@ -530,7 +532,7 @@ static void ReadNamedBones(int count, int root,
         }
     }
     if (strReqs == 0) return;
-    TargetProcess.ExecuteScatterReadCached(sc);
+    TargetProcess.ExecuteReadScatter(sc);
 
     outNamed.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -890,6 +892,7 @@ bool BuildLayoutFromView(U view, const Read& read, RigLayout& out)
                 pushAnchor(headTop);
         } else if (out.head < 0) {
             out.head = headTop;
+            out.headIsCrown = true;
             pushAnchor(headTop);
             if (out.neck < 0 && parent[headTop] >= 0) {
                 out.neck = parent[headTop];
@@ -1295,9 +1298,13 @@ static bool BuildPoseOutput(const RigLayout& layout, std::vector<TRS>& local,
 
     std::vector<BoneSegment> result;
     result.reserve(layout.segments.size());
+    auto makeSegId = [](int a, int b) -> std::uint64_t {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << 32) |
+                static_cast<std::uint64_t>(static_cast<std::uint32_t>(b));
+    };
     for (const auto& seg : layout.segments) {
         if (!worldValid[seg.first] || !worldValid[seg.second]) continue;
-        result.push_back({world[seg.first], world[seg.second]});
+        result.push_back({world[seg.first], world[seg.second], makeSegId(seg.first, seg.second)});
     }
     // Reject partial/torn pose reads where one or more rig segments dropped out
     // mid-DMA so the reader retries or keeps the previous intact frame instead
@@ -1314,7 +1321,7 @@ static bool BuildPoseOutput(const RigLayout& layout, std::vector<TRS>& local,
                 const float dz = world[b].z - world[p].z;
                 const float lenSq = dx*dx + dy*dy + dz*dz;
                 if (lenSq > 0.0004f && lenSq < 1.44f) {
-                    result.push_back({world[p], world[b]});
+                    result.push_back({world[p], world[b], makeSegId(p, b)});
                 }
             }
         }
@@ -1357,6 +1364,41 @@ static bool BuildPoseOutput(const RigLayout& layout, std::vector<TRS>& local,
             if (!anchorOk(index)) continue;
             points->*bone.point = world[index];
             points->available |= 1u << b;
+        }
+        // M_head_1_jnt sits at the base of the skull / top of the neck (~1.614 m),
+        // while the 3D model head mesh spans ~1.594..1.792 m (center ~1.693 m,
+        // local offset {-0.0810, -0.0122, 0} in M_head_1_jnt space, ~8.2 cm along
+        // the neck -> skull axis). Shift points->head to the model head center
+        // without altering worldMatricesOut (which skinning binds to M_head_1_jnt).
+        if (points->hasHead && !layout.headIsCrown) {
+            constexpr float kHeadCenterOffset = 0.082f;
+            Vec upDir{0.f, 1.f, 0.f};
+            Vec offset{0.f, kHeadCenterOffset, 0.f};
+            if (points->hasNeck) {
+                const Vec nd{
+                    world[layout.head].x - world[layout.neck].x,
+                    world[layout.head].y - world[layout.neck].y,
+                    world[layout.head].z - world[layout.neck].z
+                };
+                const float nLen = std::sqrt(nd.x * nd.x + nd.y * nd.y + nd.z * nd.z);
+                if (nLen > 0.02f && nLen < 0.30f) {
+                    upDir = {nd.x / nLen, nd.y / nLen, nd.z / nLen};
+                    offset = {
+                        upDir.x * kHeadCenterOffset,
+                        upDir.y * kHeadCenterOffset,
+                        upDir.z * kHeadCenterOffset
+                    };
+                }
+            }
+            const Vec scaledLocal = Mul(worldScale[layout.head], {-0.0810f, -0.0122f, 0.f});
+            const Vec rotOff = Rotate(worldRot[layout.head], scaledLocal);
+            const float rLen = std::sqrt(rotOff.x * rotOff.x + rotOff.y * rotOff.y + rotOff.z * rotOff.z);
+            if (Finite(rotOff) && rLen > 0.04f && rLen < 0.14f) {
+                const float align = (rotOff.x * upDir.x + rotOff.y * upDir.y + rotOff.z * upDir.z) / rLen;
+                if (align > 0.35f)
+                    offset = rotOff;
+            }
+            points->head = Add(points->head, offset);
         }
     }
     return !out.empty() || (points && points->available != 0);

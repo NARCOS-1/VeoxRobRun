@@ -244,7 +244,7 @@ HumanizeState g_humanize{};
 // writes stay blocked for a second after the reader reports a new session so
 // the new objects can be re-resolved first.
 std::uint64_t g_lastSessionGeneration = 0;
-std::uint64_t g_writeBlockedUntil = 0;
+std::atomic<std::uint64_t> g_writeBlockedUntil{ 0 };
 
 struct MotionHistoryEntry {
     Vector3 position{};
@@ -670,11 +670,11 @@ const char* AimTargetSkipReason(const RobRunReader::EntityData& ent, const AimCo
 
 Vector3 BonePoint(const RobRunReader::EntityData& ent, int bone)
 {
-    static const float standingHeights[] = { 1.62f, 1.45f, 1.25f, 0.95f };
-    static const float crouchHeights[]   = { 1.18f, 1.05f, 0.88f, 0.65f };
-    static const float vehicleHeights[]  = { 1.12f, 0.98f, 0.80f, 0.55f };
+    static const float standingHeights[] = { 1.69f, 1.53f, 1.29f, 0.94f };
+    static const float crouchHeights[]   = { 1.25f, 1.10f, 0.90f, 0.65f };
+    static const float vehicleHeights[]  = { 1.20f, 1.04f, 0.82f, 0.55f };
     // Relative vertical offsets between real skeleton anchors (metres)
-    static const float anchorRelY[]      = { 0.62f, 0.48f, 0.28f, 0.00f }; // Head, Neck, Chest, Pelvis vs Pelvis
+    static const float anchorRelY[]      = { 0.75f, 0.59f, 0.35f, 0.00f }; // Head, Neck, Chest, Pelvis vs Pelvis
     const int index = (bone >= 0 && bone < 4) ? bone : 0;
 
     const Vector3 root(ent.position.x, ent.position.y + 1.f, ent.position.z);
@@ -1832,6 +1832,7 @@ void StartAimWorker()
     Keyboard::SetAsyncKeyPolling(true);
     g_aimWorkerStop.store(false, std::memory_order_relaxed);
     g_aimWorkerThread = std::thread([] {
+        VeoxInstallSeTranslator();
         using clock = std::chrono::steady_clock;
         // High-resolution waitable timer: sleep_for(2 ms) rounds up to the
         // 15.6 ms system tick unless something else raised the timer period.
@@ -2115,7 +2116,7 @@ void TickTrigger()
     const float centerY = dispY * 0.5f;
     const float halfH = dispY * 0.5f;
     const bool haveLocalPos = !snapshot->localPosition.IsZero();
-    const bool bvhLoaded = RobRunReader::GetBvhStatus().loaded;
+    const bool bvhLoaded = RobRunReader::GetBvhStatus().active;
     const int trigBone = std::clamp(cfg.TriggerBone, 0, 4);
     // World-space anatomical radii (metres) for Head, Neck, Chest, Pelvis
     static constexpr float kBoneRadii[4] = { 0.13f, 0.11f, 0.22f, 0.20f };
@@ -2394,7 +2395,7 @@ void Tick()
         ClearTargetLock();
         previousBone = {};
         ResetMotionHistory();
-        g_writeBlockedUntil = GetTickCount64() + 1000;
+        g_writeBlockedUntil.store(GetTickCount64() + 1000, std::memory_order_release);
     }
 
     if (!cfg.KeepLockAfterVehicleExit)
@@ -2488,7 +2489,7 @@ void Tick()
     const float observationAgeMs = snapshot->stampUs != 0 && steadyNowUs >= snapshot->stampUs
         ? std::clamp(static_cast<float>(steadyNowUs - snapshot->stampUs) * 0.001f, 0.f, 80.f)
         : 0.f;
-    const bool bvhLoaded = RobRunReader::GetBvhStatus().loaded;
+    const bool bvhLoaded = RobRunReader::GetBvhStatus().active;
 
     // Bounded sample table: entity ids churn across matches, so drop stale
     // history rather than letting the map grow for the whole session.
@@ -2859,7 +2860,7 @@ void Tick()
             g_writeHealthy = false;
             g_haveLastInputAngles = false;
             g_lastVerdict = "stale snapshot";
-        } else if (now < g_writeBlockedUntil || !sessionSettled) {
+        } else if (now < g_writeBlockedUntil.load(std::memory_order_acquire) || !sessionSettled) {
             g_writeHealthy = false;
             g_haveLastInputAngles = false;
             g_lastVerdict = "level transition";
@@ -3289,7 +3290,7 @@ static bool CanSafelyWriteSession(const RobRunReader::SnapshotPtr& snap, std::ui
     if (snap->sessionChangedMs != 0 &&
         (now < snap->sessionChangedMs || (now - snap->sessionChangedMs) < 2000))
         return false;
-    if (now < g_writeBlockedUntil)
+    if (now < g_writeBlockedUntil.load(std::memory_order_acquire))
         return false;
     return true;
 }
@@ -3448,6 +3449,7 @@ static void StartRecoilWorkerLocked()
     StopRecoilWorkerLocked();
     g_recoilStop.store(false, std::memory_order_relaxed);
     g_recoilThread = std::thread([] {
+        VeoxInstallSeTranslator();
         while (!g_recoilStop.load(std::memory_order_relaxed)) {
             try { TickRecoil(); } catch (...) {}
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

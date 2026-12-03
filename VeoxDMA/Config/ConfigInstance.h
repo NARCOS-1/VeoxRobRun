@@ -8,10 +8,13 @@
 #include "LootFilterConfig.h"
 #include "SkinConfig.h"
 #include <cassert>
+#include <shared_mutex>
 
 class ConfigInstances
 {
 public:
+	mutable std::shared_mutex ConfigMutex;
+
 	PlayerConfig Player = PlayerConfig(LIT("Player"));
 	OverlayConfig Overlay = OverlayConfig(LIT("Overlay"));
 	WorldConfig World = WorldConfig(LIT("World"));
@@ -55,32 +58,7 @@ public:
 		Skin.Enabled = false;
 	}
 
-	json ToJson()
-	{
-		if (!Overlay.MemWriteMaster)
-			DisableAllMemWriteFeatures();
-		json jsoned;
-		jsoned.merge_patch(Player.ToJson());
-		jsoned.merge_patch(Overlay.ToJson());
-		jsoned.merge_patch(World.ToJson());
-		jsoned.merge_patch(Aim.ToJson());
-		jsoned.merge_patch(Radar.ToJson());
-		jsoned.merge_patch(LootFilter.ToJson());
-		jsoned.merge_patch(Skin.ToJson());
-		return jsoned;
-	}
-
-	void FromJson(json jsoned)
-	{
-		Player.FromJson(jsoned);
-		Overlay.FromJson(jsoned);
-		World.FromJson(jsoned);
-		Aim.FromJson(jsoned);
-		Radar.FromJson(jsoned);
-		LootFilter.FromJson(jsoned);
-		Skin.FromJson(jsoned);
-		if (!Overlay.MemWriteMaster)
-			DisableAllMemWriteFeatures();
-	}
+	std::string SerializeToJsonString(int indent = 2);
+	void DeserializeFromJsonString(const std::string& text);
 };
 inline ConfigInstances ConfigInstance;

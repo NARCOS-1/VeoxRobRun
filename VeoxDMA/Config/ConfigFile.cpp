@@ -1,24 +1,65 @@
 #include "pch.h"
 #include "ConfigFile.h"
 #include "ConfigInstance.h"
+#include <shlobj.h>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
+#include <iterator>
 #include <thread>
 
 namespace {
 
-const std::wstring kConfigDirW = L"C:\\VeoxDMA\\RobRun";
-const std::string kConfigDirA = "C:\\VeoxDMA\\RobRun";
+const std::wstring kLegacyConfigDirW = L"C:\\VeoxDMA\\RobRun";
+std::wstring g_configDirW;
+std::string g_configDirA;
+bool g_dirInitialized = false;
 
 std::string g_activeConfig = "default";
 wchar_t g_activeConfigPathW[1024] = {};
 
+void InitConfigDir()
+{
+    if (g_dirInitialized) return;
+    g_dirInitialized = true;
+
+    std::filesystem::path dir;
+    wchar_t localAppData[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localAppData)) &&
+        localAppData[0] != L'\0') {
+        dir = std::filesystem::path(localAppData) / L"VeoxDMA" / L"RobRun";
+    } else {
+        dir = kLegacyConfigDirW;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    // One-time non-destructive migration of existing profile JSON files from
+    // the legacy C:\VeoxDMA\RobRun folder if the new LocalAppData folder does
+    // not already contain them.
+    if (dir != kLegacyConfigDirW && std::filesystem::exists(kLegacyConfigDirW, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(kLegacyConfigDirW, ec)) {
+            if (!entry.is_regular_file()) continue;
+            auto ext = entry.path().extension().string();
+            for (auto& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (ext != ".json") continue;
+            const auto dst = dir / entry.path().filename();
+            if (!std::filesystem::exists(dst, ec))
+                std::filesystem::copy_file(entry.path(), dst, std::filesystem::copy_options::skip_existing, ec);
+        }
+    }
+
+    g_configDirW = dir.wstring();
+    g_configDirA = dir.string();
+}
+
 void EnsureDirectoryExists()
 {
+    InitConfigDir();
     std::error_code ec;
-    std::filesystem::create_directories(kConfigDirW, ec);
+    std::filesystem::create_directories(g_configDirW, ec);
 }
 
 // Config names come straight from the UI, so they are treated as untrusted:
@@ -55,7 +96,7 @@ void UpdateActivePath()
     if (safeName.empty()) safeName = "default";
 
     g_activeConfig = safeName;
-    std::wstring fullPath = kConfigDirW + L"\\" + std::wstring(safeName.begin(), safeName.end()) + L".json";
+    std::wstring fullPath = g_configDirW + L"\\" + std::wstring(safeName.begin(), safeName.end()) + L".json";
     wcscpy_s(g_activeConfigPathW, fullPath.c_str());
 }
 
@@ -66,7 +107,7 @@ namespace ConfigFile {
 const wchar_t* Directory()
 {
     EnsureDirectoryExists();
-    return kConfigDirW.c_str();
+    return g_configDirW.c_str();
 }
 
 const wchar_t* Path()
@@ -78,7 +119,7 @@ const wchar_t* Path()
 std::string GetConfigDirectory()
 {
     EnsureDirectoryExists();
-    return kConfigDirA;
+    return g_configDirA;
 }
 
 std::string GetActiveConfigName()
@@ -104,14 +145,18 @@ std::vector<std::string> ListConfigs()
     std::vector<std::string> configs;
     std::error_code ec;
 
-    for (const auto& entry : std::filesystem::directory_iterator(kConfigDirW, ec))
+    for (const auto& entry : std::filesystem::directory_iterator(g_configDirW, ec))
     {
         if (!entry.is_regular_file()) continue;
         auto ext = entry.path().extension().string();
         for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
         if (ext == ".json")
         {
-            configs.push_back(entry.path().stem().string());
+            const std::string stem = entry.path().stem().string();
+            // Exclude non-profile sidecar JSON files stored in the same AppData dir.
+            if (stem == "web-radar-access" || stem == "kill-history")
+                continue;
+            configs.push_back(stem);
         }
     }
 
@@ -140,13 +185,13 @@ bool Save(const std::string& name)
     UpdateActivePath();
 
     const std::filesystem::path fullPath =
-        std::filesystem::path(kConfigDirW) / (target + ".json");
+        std::filesystem::path(g_configDirW) / (target + ".json");
     const std::filesystem::path tmpPath = fullPath.string() + ".tmp";
 
     // Serialize first: a throw here must leave the live file untouched.
     std::string text;
     try {
-        text = ConfigInstance.ToJson().dump(2);
+        text = ConfigInstance.SerializeToJsonString(2);
     }
     catch (const std::exception& e) {
         LOG("[Config] serialize failed: %s\n", e.what());
@@ -204,12 +249,12 @@ bool Load(const std::string& name)
         target = "default";
     }
 
-    std::filesystem::path fullPath = std::filesystem::path(kConfigDirW) / (target + ".json");
+    std::filesystem::path fullPath = std::filesystem::path(g_configDirW) / (target + ".json");
     std::ifstream in(fullPath, std::ios::binary);
     if (!in) {
         auto list = ListConfigs();
         if (!list.empty()) {
-            fullPath = std::filesystem::path(kConfigDirW) / (list[0] + ".json");
+            fullPath = std::filesystem::path(g_configDirW) / (list[0] + ".json");
             target = list[0];
             in.open(fullPath, std::ios::binary);
         }
@@ -222,9 +267,8 @@ bool Load(const std::string& name)
     }
 
     try {
-        json parsed;
-        in >> parsed;
-        ConfigInstance.FromJson(parsed);
+        const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        ConfigInstance.DeserializeFromJsonString(raw);
         g_activeConfig = target;
         UpdateActivePath();
     }
@@ -264,8 +308,8 @@ bool RenameConfig(const std::string& oldName, const std::string& newName)
         return false;
     }
 
-    std::filesystem::path oldPath = std::filesystem::path(kConfigDirW) / (safeOld + ".json");
-    std::filesystem::path newPath = std::filesystem::path(kConfigDirW) / (safeNew + ".json");
+    std::filesystem::path oldPath = std::filesystem::path(g_configDirW) / (safeOld + ".json");
+    std::filesystem::path newPath = std::filesystem::path(g_configDirW) / (safeNew + ".json");
 
     std::error_code ec;
     if (!std::filesystem::exists(oldPath, ec)) return false;
@@ -294,7 +338,7 @@ bool DeleteConfig(const std::string& name)
     }
     EnsureDirectoryExists();
 
-    std::filesystem::path path = std::filesystem::path(kConfigDirW) / (safe + ".json");
+    std::filesystem::path path = std::filesystem::path(g_configDirW) / (safe + ".json");
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return false;
 

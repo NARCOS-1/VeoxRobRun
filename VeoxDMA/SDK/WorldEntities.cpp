@@ -22,12 +22,16 @@ inline constexpr bool kReadInventories = false;
 
 namespace RobRunWorld {
 
-namespace { void ResetLiveItemCache(); }
+namespace {
+void ResetLiveItemCache();
+void ResetDynamicFieldCaches();
+}
 
 void Init(std::uintptr_t gameAssemblyBase)
 {
     Il2Cpp::Init(gameAssemblyBase);
     ResetLiveItemCache();
+    ResetDynamicFieldCaches();
 }
 
 static bool IsPaintingId(std::string_view id)
@@ -202,6 +206,136 @@ bool ReadVehiclePosition(std::uintptr_t transform, Vector3& out)
         ValidPosition(out)) {
         return true;
     }
+    return false;
+}
+
+struct RotFieldCache {
+    std::uintptr_t offset = 0;
+    std::uint8_t typeCode = 0;
+    int kind = 0; // 0=none, 1=quat, 2=eulerV3, 3=floatYaw
+    std::uintptr_t wrapValOff = 0;
+    std::uintptr_t wrapDataOff = 0;
+};
+
+static std::unordered_map<std::uintptr_t, RotFieldCache> g_rotFieldCache;
+static std::uintptr_t g_grenadeFlyPhysOff = 0;
+static std::uintptr_t g_grenadeIsSleepOff = 0;
+
+void ResetDynamicFieldCaches()
+{
+    g_rotFieldCache.clear();
+    g_grenadeFlyPhysOff = 0;
+    g_grenadeIsSleepOff = 0;
+}
+
+bool ReadVehicleYaw(std::uintptr_t transform, float& yawDegOut)
+{
+    yawDegOut = 0.f;
+    if (transform <= 0x10000) return false;
+
+    const std::uintptr_t klass = Il2Cpp::ClassOf(transform);
+    if (klass <= 0x10000) return false;
+
+    auto it = g_rotFieldCache.find(klass);
+    if (it == g_rotFieldCache.end()) {
+        RotFieldCache entry{};
+        Il2Cpp::Field f{};
+        static const char* const kQuatNames[] = {
+            "<Rotation>k__BackingField", "Rotation", "_rotation", "rotation"
+        };
+        static const char* const kEulerNames[] = {
+            "<EulerAngles>k__BackingField", "EulerAngles", "_eulerAngles",
+            "<Orientation>k__BackingField", "Orientation"
+        };
+        static const char* const kYawNames[] = {
+            "<Yaw>k__BackingField", "Yaw", "_yaw", "<Angle>k__BackingField"
+        };
+        auto probe = [&](const char* const* names, std::size_t n, int kind) {
+            for (std::size_t i = 0; i < n; ++i) {
+                if (Il2Cpp::FindField(klass, names[i], f) && f.offset >= 0x10 && f.offset < 0x200) {
+                    entry.offset = static_cast<std::uintptr_t>(f.offset);
+                    entry.typeCode = f.typeCode;
+                    entry.kind = kind;
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!probe(kQuatNames, std::size(kQuatNames), 1) &&
+            !probe(kEulerNames, std::size(kEulerNames), 2)) {
+            probe(kYawNames, std::size(kYawNames), 3);
+        }
+        it = g_rotFieldCache.emplace(klass, entry).first;
+    }
+
+    RotFieldCache& cache = it->second;
+    if (cache.kind == 0 || !cache.offset) return false;
+
+    const bool isRef = (cache.typeCode == rr::Il2CppType::CodeClass ||
+                        cache.typeCode == rr::Il2CppType::CodeGenericInstance ||
+                        cache.typeCode == rr::Il2CppType::CodeObject);
+
+    auto readQuatAt = [](std::uintptr_t addr, float& outYaw) -> bool {
+        float q[4]{};
+        if (!RobRunMemory::ReadBytes(addr, q, sizeof(q))) return false;
+        const float n2 = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
+        if (!std::isfinite(n2) || n2 < 0.85f || n2 > 1.15f) return false;
+        // Unity left-handed Y-up quaternion -> forward (sin yaw, _, cos yaw)
+        const float fx = 2.f * (q[0] * q[2] + q[3] * q[1]);
+        const float fz = 1.f - 2.f * (q[0] * q[0] + q[1] * q[1]);
+        if (!std::isfinite(fx) || !std::isfinite(fz) || (fx*fx + fz*fz) < 1e-6f) return false;
+        outYaw = std::atan2(fx, fz) * (180.f / 3.14159265f);
+        return std::isfinite(outYaw);
+    };
+
+    if (cache.kind == 1) {
+        if (!isRef) return readQuatAt(transform + cache.offset, yawDegOut);
+        std::uintptr_t wrap = RobRunMemory::ReadPtr(transform + cache.offset);
+        if (wrap <= 0x10000) return false;
+        if (!cache.wrapValOff) {
+            const auto wk = Il2Cpp::ClassOf(wrap);
+            Il2Cpp::Field df{};
+            if (Il2Cpp::FindField(wk, "_data", df) && df.offset >= 0x10 && df.offset < 0x80)
+                cache.wrapDataOff = static_cast<std::uintptr_t>(df.offset);
+            const std::uintptr_t inner = cache.wrapDataOff ? RobRunMemory::ReadPtr(wrap + cache.wrapDataOff) : wrap;
+            const auto ik = Il2Cpp::ClassOf(inner);
+            static const char* const kValNames[] = { "<Value>k__BackingField", "_value", "value", "m_value" };
+            for (const char* vn : kValNames) {
+                Il2Cpp::Field vf{};
+                if (Il2Cpp::FindField(ik, vn, vf) && vf.offset >= 0x10 && vf.offset < 0x80) {
+                    cache.wrapValOff = static_cast<std::uintptr_t>(vf.offset);
+                    break;
+                }
+            }
+            if (!cache.wrapValOff) cache.wrapValOff = 0x10;
+        }
+        if (cache.wrapDataOff) {
+            wrap = RobRunMemory::ReadPtr(wrap + cache.wrapDataOff);
+            if (wrap <= 0x10000) return false;
+        }
+        return readQuatAt(wrap + cache.wrapValOff, yawDegOut);
+    }
+
+    if (cache.kind == 2) {
+        Vector3 e{};
+        bool ok = isRef
+            ? Il2Cpp::ReadPrimitiveVector3(RobRunMemory::ReadPtr(transform + cache.offset), e)
+            : RobRunMemory::ReadVector3(transform + cache.offset, e);
+        if (!ok || !std::isfinite(e.y)) return false;
+        yawDegOut = e.y;
+        return true;
+    }
+
+    if (cache.kind == 3) {
+        float y = 0.f;
+        bool ok = isRef
+            ? Il2Cpp::ReadPrimitiveFloat(RobRunMemory::ReadPtr(transform + cache.offset), y)
+            : RobRunMemory::ReadBytes(transform + cache.offset, &y, sizeof(y));
+        if (!ok || !std::isfinite(y)) return false;
+        yawDegOut = y;
+        return true;
+    }
+
     return false;
 }
 
@@ -1463,7 +1597,7 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
             if (k == Kind::Car || k == Kind::Helicopter)
                 idx[out.entities[i].id] = i;
         }
-        auto labelVehicles = [&](std::uintptr_t dictOffset, std::uintptr_t descriptionOffset) {
+        auto labelVehicles = [&](std::uintptr_t dictOffset, std::uintptr_t descriptionOffset, std::uintptr_t transformOffset) {
             std::vector<RobRunMemory::DictEntry> entries;
             if (!ReadCollection(world, dictOffset, entries)) return;
             for (const auto& e : entries) {
@@ -1473,10 +1607,16 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
                 std::string id = ReadIdentifiedId(desc);
                 if (!id.empty())
                     out.entities[it->second].label = std::move(id);
+                const std::uintptr_t tf = RobRunMemory::ReadPtr(e.value + transformOffset);
+                float yaw = 0.f;
+                if (ReadVehicleYaw(tf, yaw)) {
+                    out.entities[it->second].yaw = yaw;
+                    out.entities[it->second].hasYaw = true;
+                }
             }
         };
-        labelVehicles(rr::WorldEntitiesModel::Cars, rr::CarModel::Description);
-        labelVehicles(rr::WorldEntitiesModel::Helicopters, rr::HelicopterModel::Description);
+        labelVehicles(rr::WorldEntitiesModel::Cars, rr::CarModel::Description, rr::CarModel::Transform);
+        labelVehicles(rr::WorldEntitiesModel::Helicopters, rr::HelicopterModel::Description, rr::HelicopterModel::Transform);
     }
 
     // Also pick up any generic VehicleModel entries not already listed in Cars/Helicopters.
@@ -1496,6 +1636,11 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
                 entity.id = entry.key;
                 entity.kind = Kind::Vehicle;
                 entity.position = position;
+                float yaw = 0.f;
+                if (ReadVehicleYaw(transform, yaw)) {
+                    entity.yaw = yaw;
+                    entity.hasYaw = true;
+                }
                 entity.label = KindName(Kind::Vehicle);
                 out.entities.push_back(std::move(entity));
                 seenVehIds.insert(entry.key);
@@ -1742,6 +1887,7 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
         }
     }
 
+    const std::size_t grenadeStart = out.entities.size();
     AddDictionary(world, rr::WorldEntitiesModel::Grenades, Kind::Grenade,
         [](std::uintptr_t model, Vector3& position) {
             const std::uintptr_t transform = RobRunMemory::ReadPtr(
@@ -1749,6 +1895,45 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
             return RobRunMemory::ReadVector3(
                 transform + rr::GrenadeTransformModel::Position, position);
         }, out, out.grenades);
+
+    // Tag smoke grenades (only settled smoke clouds should occlude vischeck,
+    // never frag/flash grenades or un-detonated throws in mid-flight).
+    if (out.entities.size() > grenadeStart) {
+        std::vector<RobRunMemory::DictEntry> gEntries;
+        if (ReadCollection(world, rr::WorldEntitiesModel::Grenades, gEntries, 256)) {
+            std::unordered_map<int, std::size_t> gIdx;
+            for (std::size_t i = grenadeStart; i < out.entities.size(); ++i)
+                gIdx[out.entities[i].id] = i;
+            for (const auto& e : gEntries) {
+                auto it = gIdx.find(e.key);
+                if (it == gIdx.end() || e.value <= 0x10000) continue;
+                const std::uintptr_t desc = RobRunMemory::ReadPtr(e.value + rr::GrenadeModel::Description);
+                std::string id = ReadIdentifiedId(desc);
+                if (!id.empty()) {
+                    std::string lower = id;
+                    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    out.entities[it->second].label = std::move(id);
+                    if (lower.find("smoke") != std::string::npos) {
+                        if (!g_grenadeFlyPhysOff)
+                            g_grenadeFlyPhysOff = GrenadeFieldOffset(e.value, "<FlyPhysics>k__BackingField", rr::Il2CppType::CodeClass);
+                        bool settled = false;
+                        if (g_grenadeFlyPhysOff) {
+                            const auto phys = RobRunMemory::ReadPtr(e.value + g_grenadeFlyPhysOff);
+                            if (phys > 0x10000) {
+                                if (!g_grenadeIsSleepOff)
+                                    g_grenadeIsSleepOff = GrenadeFieldOffset(phys, "_isSleeping", rr::Il2CppType::CodeBoolean);
+                                std::uint8_t sleeping = 0;
+                                settled = g_grenadeIsSleepOff &&
+                                    RobRunMemory::ReadBytes(phys + g_grenadeIsSleepOff, &sleeping, sizeof(sleeping)) &&
+                                    sleeping == 1;
+                            }
+                        }
+                        out.entities[it->second].isActiveSmoke = settled;
+                    }
+                }
+            }
+        }
+    }
 
     // --- New dump: containers, storage and safes (scatter-accelerated) -
     AddDictionaryDescriptionScatter(world, rr::WorldEntitiesModel::LootNodes, Kind::LootNode,

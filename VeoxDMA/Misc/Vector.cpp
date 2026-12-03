@@ -114,12 +114,12 @@ int Vector3::FormattedDistance(Vector3 a, Vector3 b)
         a.y - b.y,
         a.z - b.z);
 
-    int distance = sqrt(
+    const float distance = std::sqrt(
         powf(difference.x, 2.0f) +
         powf(difference.y, 2.0f) +
         powf(difference.z, 2.0f)
     );
-    return (int)(5 * round(distance / 5.0));
+    return static_cast<int>(5 * std::round(distance / 5.0f));
 }
 
 Vector3 Vector3::Zero()

@@ -345,6 +345,7 @@ inline constexpr std::uintptr_t Crouch                  = 0x160;
 inline constexpr std::uintptr_t ItemInHands             = 0x170;
 inline constexpr std::uintptr_t CharacterSpeed          = 0x180;
 inline constexpr std::uintptr_t HasArmor                = 0x1B8;
+inline constexpr std::uintptr_t NicknameModel           = 0x1C0; // IPrimitiveModel<string>
 inline constexpr std::uintptr_t WeaponClickTickIndex    = 0x1C8;
 inline constexpr std::uintptr_t InVehicle               = 0x1D0;
 inline constexpr std::uintptr_t InVehicleModel          = InVehicle;

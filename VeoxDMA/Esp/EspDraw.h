@@ -116,6 +116,17 @@ inline ImU32 ScaleAlpha(ImU32 col, float alphaMult) {
 	return (col & ~IM_COL32_A_MASK) | (a << IM_COL32_A_SHIFT);
 }
 
+// Linearly interpolate two packed ImU32 colours in RGBA space.
+inline ImU32 LerpColour(ImU32 a, ImU32 b, float t) {
+	t = std::clamp(t, 0.0f, 1.0f);
+	const float inv = 1.0f - t;
+	const uint32_t r = static_cast<uint32_t>(((a >> IM_COL32_R_SHIFT) & 0xFF) * inv + ((b >> IM_COL32_R_SHIFT) & 0xFF) * t + 0.5f);
+	const uint32_t g = static_cast<uint32_t>(((a >> IM_COL32_G_SHIFT) & 0xFF) * inv + ((b >> IM_COL32_G_SHIFT) & 0xFF) * t + 0.5f);
+	const uint32_t bl = static_cast<uint32_t>(((a >> IM_COL32_B_SHIFT) & 0xFF) * inv + ((b >> IM_COL32_B_SHIFT) & 0xFF) * t + 0.5f);
+	const uint32_t al = static_cast<uint32_t>(((a >> IM_COL32_A_SHIFT) & 0xFF) * inv + ((b >> IM_COL32_A_SHIFT) & 0xFF) * t + 0.5f);
+	return IM_COL32(r, g, bl, al);
+}
+
 // Convert a D2D1 colour into the ImGui packed ImU32 colour. Shared by every
 // ESP module (player boxes, world entities, radar, menu previews) so the whole
 // overlay cannot carry private copies of the same conversion.

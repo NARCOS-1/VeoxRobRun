@@ -612,6 +612,33 @@ void DrawPlayers()
 	thread_local std::vector<TextSeg> lookSeg;
 	thread_local std::string segFull;
 
+	// Per-entity / per-bone render-thread visibility transition state so
+	// individual bones (e.g. a peeking forearm) glide smoothly between hidden
+	// and visible colours and cover-edge splits slide smoothly along limbs.
+	struct BoneVisSmooth {
+		float vis = 0.f;
+		float split0 = 1.f;
+		float split1 = 1.f;
+		bool lastStartsVis = false;
+		bool lastHasSplit = false;
+		bool initialized = false;
+	};
+	struct EntityVisSmooth {
+		std::uint64_t lastFrame = 0;
+		float headVis = 0.f;
+		float bodyVisRatio = 0.f;
+		bool initialized = false;
+		std::unordered_map<std::uint64_t, BoneVisSmooth> bones;
+	};
+	thread_local std::unordered_map<int, EntityVisSmooth> visSmoothMap;
+	thread_local std::uint64_t visSmoothFrame = 0;
+	++visSmoothFrame;
+
+	const float rawDt = ImGui::GetIO().DeltaTime;
+	const float dt = std::clamp(std::isfinite(rawDt) && rawDt > 0.f ? rawDt : (1.f / 60.f), 0.001f, 0.10f);
+	const float visBlendK = 1.f - std::exp(-dt / 0.090f);   // ~90 ms smooth colour fade per bone
+	const float splitBlendK = 1.f - std::exp(-dt / 0.055f); // ~55 ms responsive cover-edge slide
+
 	bool anyEnemyOnScreen = false;
 	float nearestOnScreenDist = FLT_MAX;
 
@@ -679,7 +706,43 @@ void DrawPlayers()
 		if (!pcfg.EspEnabled)
 			continue;
 
-		const float alphaMult = (!visActive || ent.visible) ? 1.0f : std::clamp(pcfg.HiddenAlpha, 0.05f, 0.60f);
+		const float maxBoneDist = ent.inVehicle ? 12.0f : 4.5f;
+
+		// Update per-entity and per-bone smooth visibility transitions.
+		EntityVisSmooth& visSmooth = visSmoothMap[ent.entityId];
+		visSmooth.lastFrame = visSmoothFrame;
+		if (visChecked) {
+			float fracSum = 0.f;
+			int validSegCount = 0;
+			for (const auto& seg : ent.bones) {
+				if (!IsValidBoneSegment(seg.a, seg.b, entPos, maxBoneDist))
+					continue;
+				fracSum += std::clamp(seg.visibleFraction, 0.f, 1.f);
+				++validSegCount;
+			}
+			const float rawBodyRatio = (validSegCount > 0)
+				? (fracSum / static_cast<float>(validSegCount))
+				: (ent.visible ? 1.f : 0.f);
+			const float rawHeadVis = ent.headVisible ? 1.f : 0.f;
+			if (!visSmooth.initialized) {
+				visSmooth.bodyVisRatio = rawBodyRatio;
+				visSmooth.headVis = rawHeadVis;
+				visSmooth.initialized = true;
+			} else {
+				visSmooth.bodyVisRatio += (rawBodyRatio - visSmooth.bodyVisRatio) * visBlendK;
+				visSmooth.headVis += (rawHeadVis - visSmooth.headVis) * visBlendK;
+			}
+		} else {
+			visSmooth.bodyVisRatio = 1.f;
+			visSmooth.headVis = 1.f;
+			visSmooth.initialized = false;
+		}
+
+		const float hiddenAlpha = std::clamp(pcfg.HiddenAlpha, 0.15f, 1.0f);
+		const float entityVisBoost = std::clamp(visSmooth.bodyVisRatio * 2.5f, 0.f, 1.f);
+		const float alphaMult = !visActive
+			? 1.0f
+			: (hiddenAlpha + (1.0f - hiddenAlpha) * entityVisBoost);
 		const ImU32 teamCol = Esp::D2DColorToImU32(pcfg.TeammateColour);
 		const ImU32 teamBoxCol = Esp::D2DColorToImU32(pcfg.TeammateBoxColour);
 		const ImU32 teamSkelCol = Esp::D2DColorToImU32(pcfg.TeammateSkeletonColour);
@@ -720,12 +783,13 @@ void DrawPlayers()
 
 		const bool drawSkeleton = isTeammate ? pcfg.TeammateSkeleton : pcfg.Skeleton;
 		const ImU32 visCol = Esp::D2DColorToImU32(pcfg.VisibleColour);
-		const ImU32 hidCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.HiddenColour), alphaMult);
+		// Hidden bones stay dimmed at HiddenAlpha even when another limb (e.g. forearm) peeks out.
+		const ImU32 hidCol = Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.HiddenColour), hiddenAlpha);
 		const ImU32 visibleBoneCol = isTeammate ? teamSkelCol : visCol;
 
-		const float maxBoneDist = ent.inVehicle ? 12.0f : 3.0f;
-		for (const auto& seg : ent.bones)
+		for (std::size_t segIdx = 0; segIdx < ent.bones.size(); ++segIdx)
 		{
+			const auto& seg = ent.bones[segIdx];
 			if (!IsValidBoneSegment(seg.a, seg.b, entPos, maxBoneDist))
 				continue;
 
@@ -735,22 +799,85 @@ void DrawPlayers()
 
 			if (drawSkeleton)
 			{
-				if (visChecked && seg.visibilitySplits[0] < 1.f) {
-					ImVec2 start = a;
-					bool segmentVisible = seg.startsVisible;
-					for (const float split : seg.visibilitySplits) {
-						if (split >= 1.f) break;
-						ImVec2 point{};
-						if (!Project(viewProjection, Vector3::Lerp(seg.a, seg.b, split), screenW, screenH, point))
-							continue;
-						dl->AddLine(start, point, segmentVisible ? visibleBoneCol : hidCol, pcfg.SkeletonThickness);
-						start = point;
-						segmentVisible = !segmentVisible;
-					}
-					dl->AddLine(start, b, segmentVisible ? visibleBoneCol : hidCol, pcfg.SkeletonThickness);
+				if (!visChecked) {
+					dl->AddLine(a, b, espCol, pcfg.SkeletonThickness);
 				} else {
-					const ImU32 segCol = visChecked ? (seg.visible ? visibleBoneCol : hidCol) : espCol;
-					dl->AddLine(a, b, segCol, pcfg.SkeletonThickness);
+					const std::uint64_t segKey = seg.id ? seg.id : (static_cast<std::uint64_t>(segIdx) + 1ULL);
+					BoneVisSmooth& bs = visSmooth.bones[segKey];
+					const bool hasSplit = seg.visibilitySplits[0] < 1.f;
+					const float targetVis = hasSplit
+						? std::clamp(seg.visibleFraction, 0.f, 1.f)
+						: (seg.visible ? 1.f : 0.f);
+					if (!bs.initialized) {
+						bs.vis = targetVis;
+						bs.split0 = seg.visibilitySplits[0];
+						bs.split1 = seg.visibilitySplits[1];
+						bs.lastStartsVis = seg.startsVisible;
+						bs.lastHasSplit = hasSplit;
+						bs.initialized = true;
+					} else {
+						bs.vis += (targetVis - bs.vis) * visBlendK;
+						if (hasSplit) {
+							if (bs.lastHasSplit && bs.lastStartsVis == seg.startsVisible) {
+								bs.split0 += (seg.visibilitySplits[0] - bs.split0) * splitBlendK;
+								if (seg.visibilitySplits[1] < 1.f && bs.split1 < 1.f)
+									bs.split1 += (seg.visibilitySplits[1] - bs.split1) * splitBlendK;
+								else
+									bs.split1 = seg.visibilitySplits[1];
+							} else {
+								bs.split0 = seg.visibilitySplits[0];
+								bs.split1 = seg.visibilitySplits[1];
+							}
+						}
+						bs.lastStartsVis = seg.startsVisible;
+						bs.lastHasSplit = hasSplit;
+					}
+
+					if (hasSplit) {
+						// Draw partially occluded bone with a soft feathered gradient
+						// across each cover boundary so visibility glides smoothly along limbs.
+						const float splits[2] = {
+							std::clamp(bs.split0, 0.01f, 0.99f),
+							(bs.split1 < 1.f) ? std::clamp(bs.split1, std::clamp(bs.split0, 0.01f, 0.98f) + 0.01f, 0.99f) : 1.f
+						};
+						auto projAt = [&](float t, ImVec2& outPt) {
+							if (t <= 0.f) { outPt = a; return true; }
+							if (t >= 1.f) { outPt = b; return true; }
+							return Project(viewProjection, Vector3::Lerp(seg.a, seg.b, t), screenW, screenH, outPt);
+						};
+						constexpr float kFeather = 0.07f;
+						float cursorT = 0.f;
+						ImVec2 cursorPt = a;
+						bool curVis = seg.startsVisible;
+
+						auto drawSpan = [&](float nextT, ImU32 col) {
+							if (nextT <= cursorT + 1e-4f) return;
+							ImVec2 nextPt{};
+							if (!projAt(nextT, nextPt)) return;
+							dl->AddLine(cursorPt, nextPt, col, pcfg.SkeletonThickness);
+							cursorT = nextT;
+							cursorPt = nextPt;
+						};
+
+						for (int si = 0; si < 2; ++si) {
+							const float sp = splits[si];
+							if (sp >= 1.f) break;
+							const float prevLim = cursorT;
+							const float nextLim = (si == 0 && splits[1] < 1.f) ? splits[1] : 1.f;
+							const float fLo = std::max(prevLim, sp - kFeather);
+							const float fHi = std::min(nextLim, sp + kFeather);
+							const ImU32 fromCol = curVis ? visibleBoneCol : hidCol;
+							const ImU32 toCol = curVis ? hidCol : visibleBoneCol;
+							drawSpan(fLo, fromCol);
+							drawSpan(sp, Esp::LerpColour(fromCol, toCol, 0.35f));
+							drawSpan(fHi, Esp::LerpColour(fromCol, toCol, 0.70f));
+							curVis = !curVis;
+						}
+						drawSpan(1.f, curVis ? visibleBoneCol : hidCol);
+					} else {
+						const ImU32 segCol = Esp::LerpColour(hidCol, visibleBoneCol, bs.vis);
+						dl->AddLine(a, b, segCol, pcfg.SkeletonThickness);
+					}
 				}
 			}
 			minX = std::min(minX, std::min(a.x, b.x));
@@ -761,23 +888,18 @@ void DrawPlayers()
 		}
 
 		if (pcfg.HeadCircle && drawSkeleton &&
-			ent.bonePoints.hasHead && ent.bonePoints.hasNeck &&
-			IsValidBone(ent.bonePoints.head, entPos, maxBoneDist) &&
-			IsValidBone(ent.bonePoints.neck, entPos, maxBoneDist))
+			ent.bonePoints.hasHead &&
+			IsValidBone(ent.bonePoints.head, entPos, maxBoneDist))
 		{
-			const Vector3& head = ent.bonePoints.head;
-			const Vector3& neck = ent.bonePoints.neck;
-			const float headRadius = Distance(head, neck) * 0.5f;
-			const Vector3 center(
-				(head.x + neck.x) * 0.5f,
-				(head.y + neck.y) * 0.5f,
-				(head.z + neck.z) * 0.5f);
+			const Vector3& center = ent.bonePoints.head;
+			constexpr float headRadius = 0.10f;
 			ImVec2 sc{}; float sr = 0.f;
-			if (headRadius > 0.02f &&
-				ProjectWithRadius(viewProjection, center, headRadius,
+			if (ProjectWithRadius(viewProjection, center, headRadius,
 					screenW, screenH, sc, sr))
 			{
-				const ImU32 headCol = visChecked ? (ent.headVisible ? visibleBoneCol : hidCol) : espCol;
+				const ImU32 headCol = visChecked
+					? Esp::LerpColour(hidCol, visibleBoneCol, visSmooth.headVis)
+					: espCol;
 				dl->AddCircle(sc, sr, headCol, 0, 2.f);
 			}
 		}
@@ -830,7 +952,7 @@ void DrawPlayers()
 
 			ImU32 snapCol = isTeammate ? teamCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.SnaplineColour), alphaMult);
 			if (visActive) {
-				snapCol = ent.visible ? visCol : hidCol;
+				snapCol = Esp::LerpColour(hidCol, visCol, entityVisBoost);
 			}
 			dl->AddLine(origin, snapTarget, snapCol, 1.2f);
 		}
@@ -848,7 +970,7 @@ void DrawPlayers()
 			{
 				ImU32 headCol = isTeammate ? teamCol : Esp::ScaleAlpha(Esp::D2DColorToImU32(pcfg.HeadDotColour), alphaMult);
 				if (visActive) {
-					headCol = ent.headVisible ? visCol : hidCol;
+					headCol = Esp::LerpColour(hidCol, visCol, visSmooth.headVis);
 				}
 				dl->AddCircleFilled(headScreen, pcfg.HeadDotRadius, headCol);
 				dl->AddCircle(headScreen, pcfg.HeadDotRadius, IM_COL32(0, 0, 0, 180), 0, 1.0f);
@@ -1075,6 +1197,16 @@ void DrawPlayers()
 					}
 				}
 			}
+		}
+	}
+
+	// Prune smoothing state for entities absent for > 120 frames.
+	if ((visSmoothFrame & 63u) == 0 && visSmoothMap.size() > 64) {
+		for (auto it = visSmoothMap.begin(); it != visSmoothMap.end(); ) {
+			if (visSmoothFrame - it->second.lastFrame > 120)
+				it = visSmoothMap.erase(it);
+			else
+				++it;
 		}
 	}
 

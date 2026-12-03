@@ -648,37 +648,18 @@ struct NativeCameraSnapshot {
     bool poseValid = false;
 };
 
-static std::atomic<std::uint64_t> g_nativeCamSeq{ 0 };
+static std::mutex g_nativeCamMutex;
 static NativeCameraSnapshot g_nativeCamBuf{};
-static std::mutex g_nativeCamWriteMutex;
 
 static void PublishNativeCamera(const NativeCameraSnapshot& next)
 {
-    std::lock_guard<std::mutex> lock(g_nativeCamWriteMutex);
-    const std::uint64_t seq = g_nativeCamSeq.load(std::memory_order_relaxed);
-    g_nativeCamSeq.store(seq + 1, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_nativeCamMutex);
     g_nativeCamBuf = next;
-    std::atomic_thread_fence(std::memory_order_release);
-    g_nativeCamSeq.store(seq + 2, std::memory_order_release);
 }
 
 static NativeCameraSnapshot LoadNativeCamera()
 {
-    NativeCameraSnapshot out{};
-    for (int tries = 0; tries < 64; ++tries) {
-        const std::uint64_t s1 = g_nativeCamSeq.load(std::memory_order_acquire);
-        if (s1 & 1u) {
-            _mm_pause();
-            continue;
-        }
-        out = g_nativeCamBuf;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const std::uint64_t s2 = g_nativeCamSeq.load(std::memory_order_acquire);
-        if (s1 == s2)
-            return out;
-    }
-    std::lock_guard<std::mutex> lock(g_nativeCamWriteMutex);
+    std::lock_guard<std::mutex> lock(g_nativeCamMutex);
     return g_nativeCamBuf;
 }
 
@@ -690,17 +671,24 @@ static std::vector<std::vector<std::uint32_t>> g_bvhIgnoreHistory;
 static constexpr float kVisibilityRayStart = 0.20f;
 static std::string g_bvhRequestedPath;
 static std::uint64_t g_bvhLastAttemptMs = 0;
-static CollisionBVH::DynamicOccluders g_dynOccluders;
+static std::shared_ptr<const CollisionBVH::DynamicOccluders> g_dynOccluders =
+    std::make_shared<CollisionBVH::DynamicOccluders>();
 static std::mutex g_dynOccludersMutex;
 static std::atomic<bool> g_localInVehicle{ false };
 static std::atomic<int>  g_localVehicleId{ 0 };
 
+static std::shared_ptr<const CollisionBVH::DynamicOccluders> LoadDynamicOccluders()
+{
+    std::lock_guard<std::mutex> lock(g_dynOccludersMutex);
+    return g_dynOccluders;
+}
+
 static void UpdateDynamicOccluders(const std::shared_ptr<const RobRunWorld::State>& world)
 {
     if (!world) return;
-    CollisionBVH::DynamicOccluders dyn;
-    dyn.vehicles.reserve(world->entities.size());
-    dyn.smokes.reserve(world->entities.size());
+    auto dyn = std::make_shared<CollisionBVH::DynamicOccluders>();
+    dyn->vehicles.reserve(world->entities.size());
+    dyn->smokes.reserve(world->entities.size());
 
     static std::unordered_map<int, Vector3> s_prevVehPos;
     std::unordered_set<int> seenVehIds;
@@ -733,22 +721,27 @@ static void UpdateDynamicOccluders(const std::shared_ptr<const RobRunWorld::Stat
             CollisionBVH::VehicleOBB v;
             v.entityId = e.id;
             v.center = { e.position.x, e.position.y + 0.95f, e.position.z };
-            v.yawRad = e.yaw * (3.14159265f / 180.0f);
+            v.yawRad = e.hasYaw ? (e.yaw * (3.14159265f / 180.0f)) : 0.0f;
             v.isHelicopter = (e.kind == RobRunWorld::Kind::Helicopter);
             if (v.isHelicopter) {
-                v.halfExtents = { 1.5f, 1.8f, 4.0f };
+                v.halfExtents = e.hasYaw ? CollisionBVH::Float3{ 1.5f, 1.8f, 4.0f }
+                                         : CollisionBVH::Float3{ 1.8f, 1.8f, 1.8f };
                 v.center.y = e.position.y + 1.8f;
             } else {
-                v.halfExtents = { 1.1f, 0.95f, 2.4f };
+                // Only use full directional length (4.8 m) when vehicle yaw is known;
+                // without yaw, use a conservative symmetric core so angled cars never
+                // project phantom occlusion walls into open air beside their doors.
+                v.halfExtents = e.hasYaw ? CollisionBVH::Float3{ 1.1f, 0.95f, 2.4f }
+                                         : CollisionBVH::Float3{ 1.15f, 0.95f, 1.15f };
             }
             v.InitCache();
-            dyn.vehicles.push_back(v);
+            dyn->vehicles.push_back(v);
         }
-        else if (e.kind == RobRunWorld::Kind::Grenade) {
+        else if (e.kind == RobRunWorld::Kind::Grenade && e.isActiveSmoke) {
             CollisionBVH::SmokeSphere smk;
             smk.center = { e.position.x, e.position.y + 0.5f, e.position.z };
             smk.radius = 4.5f;
-            dyn.smokes.push_back(smk);
+            dyn->smokes.push_back(smk);
         }
     }
 
@@ -767,8 +760,8 @@ static void UpdateDynamicOccluders(const std::shared_ptr<const RobRunWorld::Stat
 
 CollisionBVH::DynamicOccluders GetDynamicOccluders()
 {
-    std::lock_guard<std::mutex> lock(g_dynOccludersMutex);
-    return g_dynOccluders;
+    const auto snap = LoadDynamicOccluders();
+    return snap ? *snap : CollisionBVH::DynamicOccluders{};
 }
 
 static std::shared_ptr<const CollisionBVH::Scene> LoadBvhSnapshot()
@@ -1226,6 +1219,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     DLOG("RobRunReader::Init: starting worker threads");
     g_workerStop.store(false, std::memory_order_relaxed);
     g_workerThread = std::thread([] {
+        VeoxInstallSeTranslator();
         DLOG("Worker thread started");
         std::uint64_t perfWinStartUs = SteadyMicros();
         HANDLE paceTimer = CreateWaitableTimerExW(
@@ -1298,6 +1292,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     DLOG("RobRunReader::Init: main worker launched");
     g_worldWorkerStop.store(false, std::memory_order_relaxed);
     g_worldWorkerThread = std::thread([] {
+        VeoxInstallSeTranslator();
         DLOG("World worker thread started");
         static int wwCount = 0;
         while (!g_worldWorkerStop.load(std::memory_order_relaxed)) {
@@ -1386,6 +1381,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                     g_inventoryState = std::make_shared<RobRunInventory::State>();
                 }
             } catch (const std::exception& e) {
+                (void)e;
                 DLOG("WorldWorker EXCEPTION #%d: %s", wwCount, e.what());
             } catch (...) {
                 DLOG("WorldWorker UNKNOWN EXCEPTION #%d", wwCount);
@@ -2364,6 +2360,34 @@ static void RefreshSlotRoster(std::uintptr_t actorSlots)
                     ReadPtrFresh(root + rr::CharacterSlotsRoot::SlotDict), entries, 65536)) {
                 for (const auto& entry : entries) {
                     if (entry.key >= 0) add(entry.key, entry.value);
+                }
+            }
+        }
+    }
+
+    // Fill empty nicknames from BattleCharacterModel::NicknameModel (0x1C0).
+    // The slot model may no longer carry names; the replicated primitive does.
+    const auto entityDict = ReadPtrFresh(cachedBattleEntities + rr::BattleEntitiesModel::EntityDict);
+    if (entityDict > 0x10000) {
+        std::vector<RobRunMemory::DictEntry> entityEntries;
+        if (RobRunMemory::ReadDictInt(entityDict, entityEntries, false)) {
+            for (const auto& e : entityEntries) {
+                auto it = fresh.find(e.key);
+                if (it == fresh.end() || !it->second.nickname.empty()) continue;
+                const auto charModel = ReadPtr(e.value + rr::BattleCharacterEntityModel::ClientModel);
+                if (charModel <= 0x10000) continue;
+                // IPrimitiveModel<string> at +0x1C0 -> _data at +0x10 -> _value at +0x18
+                const auto primModel = ReadPtr(charModel + rr::BattleCharacterModel::NicknameModel);
+                if (primModel <= 0x10000) continue;
+                const auto primData = ReadPtr(primModel + 0x10);
+                if (primData <= 0x10000) continue;
+                const auto strPtr = ReadPtr(primData + 0x18);
+                if (strPtr <= 0x10000) continue;
+                std::wstring name;
+                RobRunMemory::ReadString(strPtr, name);
+                if (!name.empty()) {
+                    it->second.nickname = name;
+                    it->second.nicknameUtf8 = RobRunMemory::WideToUtf8(name);
                 }
             }
         }
@@ -5173,7 +5197,7 @@ static void UpdateInternal()
         // ---------------------------------------------------------------
         const std::uint64_t now = GetTickCount64();
         std::vector<std::size_t> lateResolve;
-        int rebuildBudget = fullMapFastMode ? 0 : 1;
+        int rebuildBudget = fullMapFastMode ? 0 : 3;
 
         if (!fullMapFastMode)
         for (std::size_t wi = 0; wi < work.size(); ++wi) {
@@ -5191,20 +5215,31 @@ static void UpdateInternal()
 
             auto& rig = rigCache[w.entityId];
             if (rig.view != viewPtr) {
-                rig.view = viewPtr;
-                rig.layoutValid = false;
-                rig.layoutStamp = 0;
-                rig.upgradeAttempts = 0;
-                rig.bones.clear();
-                rig.points = Skeleton::BonePoints{};
-                rig.prevLocalValid = false;
-                rig.smoothedValid = false;
-                rig.smoothedWorldMatrices.clear();
-                rig.lastSampledPos = Vector3{};
-                rig.lastMotionTick = 0;
-                rig.animatorActive = true;
-                rig.poseHistCount = 0;
-                rig.poseHistCursor = 0;
+                if (viewPtr == 0 && rig.layoutValid &&
+                    Skeleton::ValidateHierarchy(rig.layout, DmaReadFresh)) {
+                    // View momentarily missed in dictionary refresh while the
+                    // live transform hierarchy is still valid: keep drawing bones.
+                } else {
+                    rig.view = viewPtr;
+                    rig.layoutValid = false;
+                    rig.layoutStamp = 0;
+                    rig.upgradeAttempts = 0;
+                    rig.prevLocalValid = false;
+                    rig.smoothedValid = false;
+                    rig.poseHistCount = 0;
+                    rig.poseHistCursor = 0;
+                    // Keep last good bones on screen until the new layout finishes
+                    // rebuilding (or times out after 2.5s) instead of blinking out.
+                    if (viewPtr == 0) {
+                        if (rig.poseFailureSince == 0)
+                            rig.poseFailureSince = now;
+                        if (now - rig.poseFailureSince >= 2500) {
+                            rig.bones.clear();
+                            rig.points = Skeleton::BonePoints{};
+                            rig.smoothedWorldMatrices.clear();
+                        }
+                    }
+                }
             }
 
             // Skeleton layout rebuild is wrapped in try/catch because the
@@ -5221,16 +5256,19 @@ static void UpdateInternal()
                 if (l.rightFoot >= 0)     s += 2;
                 if (l.leftShoulder >= 0)  s += 2;
                 if (l.leftElbow >= 0)     s += 2;
-                if (l.leftHand >= 0)      s += 1;
+                if (l.leftHand >= 0)      s += 2;
                 if (l.rightShoulder >= 0) s += 2;
                 if (l.rightElbow >= 0)    s += 2;
-                if (l.rightHand >= 0)     s += 1;
+                if (l.rightHand >= 0)     s += 2;
                 return s;
             };
             auto layoutMissingLimbs = [](const Skeleton::RigLayout& l) -> bool {
                 return l.leftHip < 0 || l.rightHip < 0 ||
                        l.leftKnee < 0 || l.rightKnee < 0 ||
-                       l.leftShoulder < 0 || l.rightShoulder < 0;
+                       l.leftFoot < 0 || l.rightFoot < 0 ||
+                       l.leftShoulder < 0 || l.rightShoulder < 0 ||
+                       l.leftElbow < 0 || l.rightElbow < 0 ||
+                       l.leftHand < 0 || l.rightHand < 0;
             };
 
             auto buildBestLayout = [&](const Skeleton::ReadFn& readFn,
@@ -5249,27 +5287,25 @@ static void UpdateInternal()
             };
 
             const bool incomplete = rig.layoutValid && layoutMissingLimbs(rig.layout) &&
-                rig.upgradeAttempts < 4;
+                rig.upgradeAttempts < 6;
             const std::uint64_t upgradeIntervalMs =
-                (rig.upgradeAttempts == 0) ? 500 :
-                (rig.upgradeAttempts == 1) ? 1500 : 4000;
+                (rig.upgradeAttempts == 0) ? 200 :
+                (rig.upgradeAttempts == 1) ? 400 : 800;
             const std::uint64_t checkIntervalMs = incomplete ? upgradeIntervalMs : 1500;
             if (rig.layoutValid && now - rig.layoutStamp >= checkIntervalMs) {
-                if (viewPtr <= 0x10000 ||
-                    !Skeleton::ValidateHierarchy(rig.layout, DmaRead)) {
-                    rig.layoutStamp = now;
+                if (!Skeleton::ValidateHierarchy(rig.layout, DmaReadFresh)) {
                     rig.layoutValid = false;
                     rig.layoutStamp = 0;
                     rig.upgradeAttempts = 0;
-                } else if (incomplete && rebuildBudget > 0) {
+                } else if (incomplete && viewPtr > 0x10000 && rebuildBudget > 0) {
                     rig.layoutStamp = now;
                     --rebuildBudget;
                     ++passRebuilds;
                     ++rig.upgradeAttempts;
-                    // Silently try upgrading an incomplete layout using cached
-                    // DMA (bone name lookup inside uses 3 fast scatter calls).
+                    // Upgrade an incomplete layout using fresh DMA so newly
+                    // reallocated hierarchies under -norefresh never miss limbs.
                     Skeleton::RigLayout candidate;
-                    const bool ok = buildBestLayout(DmaRead, candidate);
+                    const bool ok = buildBestLayout(DmaReadFresh, candidate);
                     SwitchToThread();
                     if (ok && limbScore(candidate) > limbScore(rig.layout)) {
                         const bool sameBuf =
@@ -5289,13 +5325,13 @@ static void UpdateInternal()
             }
             const bool dueForRebuild = !rig.layoutValid && viewPtr > 0x10000 &&
                 rebuildBudget > 0 &&
-                (rig.layoutStamp == 0 || now - rig.layoutStamp >= 250);
+                (rig.layoutStamp == 0 || now - rig.layoutStamp >= 200);
             if (dueForRebuild) {
                 rig.layoutStamp = now;
                 --rebuildBudget;
                 ++passRebuilds;
                 Skeleton::RigLayout candidate;
-                const bool ok = buildBestLayout(DmaRead, candidate);
+                const bool ok = buildBestLayout(DmaReadFresh, candidate);
                 SwitchToThread();
                 if (ok) {
                     rig.layout = std::move(candidate);
@@ -5365,11 +5401,7 @@ static void UpdateInternal()
         int detailBudget = 8;
         const std::int64_t battleNowMs = ReadBattleNowMs(cachedBattleEntities);
         const bool carCabinSolid = ConfigInstance.Player.CarCabinSolid;
-        CollisionBVH::DynamicOccluders dynCopy;
-        {
-            std::lock_guard<std::mutex> lock(g_dynOccludersMutex);
-            dynCopy = g_dynOccluders;
-        }
+        const auto dynSnap = LoadDynamicOccluders();
 
         // --- Scatter-batched detail refresh ---
         // Collect entities needing detail refresh, then read all their
@@ -6339,63 +6371,80 @@ static void UpdateInternal()
                 } else {
                     const CollisionBVH::Float3 origin{ cameraPosition.x, cameraPosition.y, cameraPosition.z };
                     const int targetVehicleId = entity.inVehicle ? entity.vehicleId : 0;
-                    const bool skipVehicles = (passLocalInVehicle && passLocalVehicleId <= 0) || entity.inVehicle;
+                    const bool skipVehicles =
+                        (passLocalInVehicle && passLocalVehicleId <= 0) ||
+                        (entity.inVehicle && targetVehicleId <= 0);
                     const auto isVisible = [&](const Vector3& point) {
                         return !CollisionBVH::IsOccluded(*passBvh, origin, { point.x, point.y, point.z },
-                            &dynCopy, carCabinSolid, kVisibilityRayStart, passLocalVehicleId, targetVehicleId,
+                            dynSnap.get(), carCabinSolid, kVisibilityRayStart, passLocalVehicleId, targetVehicleId,
                             skipVehicles, visibilityBvh.ignoredTriangles.get());
                     };
 
+                    // Per-entity joint visibility cache (1 cm quantization) so shared
+                    // skeleton joints (elbows, shoulders, knees, pelvis) are traced once
+                    // instead of 2-4x across adjacent bone segments.
+                    struct JointVisEntry { int qx, qy, qz; bool vis; };
+                    thread_local std::vector<JointVisEntry> jointCache;
+                    jointCache.clear();
+                    auto evalJoint = [&](const Vector3& pt) -> bool {
+                        const int qx = static_cast<int>(std::lround(pt.x * 100.f));
+                        const int qy = static_cast<int>(std::lround(pt.y * 100.f));
+                        const int qz = static_cast<int>(std::lround(pt.z * 100.f));
+                        for (const auto& c : jointCache) {
+                            if (c.qx == qx && c.qy == qy && c.qz == qz)
+                                return c.vis;
+                        }
+                        const bool v = isVisible(pt);
+                        jointCache.push_back({ qx, qy, qz, v });
+                        return v;
+                    };
+
                     const auto& bp = entity.bonePoints;
-                    const float maxBoneDist = entity.inVehicle ? 12.f : 3.f;
+                    const float maxBoneDist = entity.inVehicle ? 12.f : 4.5f;
                     const Vector3 head = bp.hasHead && Skeleton::IsValidBone(bp.head, entity.position, maxBoneDist)
                         ? bp.head
-                        : entity.position + Vector3(0.f, entity.inVehicle ? 1.12f : 1.70f, 0.f);
-                    entity.headVisible = isVisible(head);
+                        : entity.position + Vector3(0.f, entity.inVehicle ? 1.20f : 1.69f, 0.f);
+                    entity.headVisible = evalJoint(head);
                     bool anyVisible = entity.headVisible;
 
                     bool sampledSegments = false;
-                    if (visRayCount > 6) {
+                    // Per-bone occlusion vischeck whenever VisRayCount >= 4 (default 8):
+                    // evaluates every bone segment individually with cached joint endpoints
+                    // and binary-search edge splits so only the peeking bone (e.g. forearm)
+                    // lights up as visible, smoothly expanding as more bones emerge.
+                    if (visRayCount >= 4 && !entity.bones.empty()) {
+                        const bool sampleMidpoint = (visRayCount > 6);
                         for (auto& seg : entity.bones) {
-                            if (!Skeleton::IsValidBoneSegment(seg.a, seg.b, entity.position, maxBoneDist))
+                            if (!Skeleton::IsValidBoneSegment(seg.a, seg.b, entity.position, maxBoneDist)) {
+                                seg.visible = false;
+                                seg.startsVisible = false;
+                                seg.visibilitySplits[0] = 1.f;
+                                seg.visibilitySplits[1] = 1.f;
+                                seg.visibleFraction = 0.f;
                                 continue;
-                            Skeleton::SampleBoneVisibility(seg, isVisible);
+                            }
+                            const bool visA = evalJoint(seg.a);
+                            const bool visB = evalJoint(seg.b);
+                            Skeleton::SampleBoneVisibilityCached(seg, visA, visB, isVisible, sampleMidpoint);
                             anyVisible |= seg.visible;
                             sampledSegments = true;
                         }
                     }
 
                     if (!sampledSegments) {
-                        const bool sampleBodyRegions = visRayCount > 2 && visRayCount <= 6 && !entity.bones.empty();
-                        const float chestHeight = entity.inVehicle ? 0.85f : (sampleBodyRegions ? 1.25f : 0.95f);
+                        // Ultra-low-cost 2-ray mode (or rigless fallback): head + chest only.
+                        const float chestHeight = entity.inVehicle ? 0.85f : 1.25f;
                         const Vector3 chest = bp.hasChest && Skeleton::IsValidBone(bp.chest, entity.position, maxBoneDist)
                             ? bp.chest
                             : entity.position + Vector3(0.f, chestHeight, 0.f);
-                        const bool chestVisible = isVisible(chest);
+                        const bool chestVisible = evalJoint(chest);
                         anyVisible |= chestVisible;
-                        if (sampleBodyRegions) {
-                            const Vector3 pelvis = bp.hasPelvis && Skeleton::IsValidBone(bp.pelvis, entity.position, maxBoneDist)
-                                ? bp.pelvis
-                                : entity.position + Vector3(0.f, entity.inVehicle ? 0.55f : 0.85f, 0.f);
-                            const bool pelvisVisible = isVisible(pelvis);
-                            const bool leftHandVisible = Skeleton::IsValidBone(bp.leftHand, entity.position, maxBoneDist) &&
-                                isVisible(bp.leftHand);
-                            const bool rightHandVisible = Skeleton::IsValidBone(bp.rightHand, entity.position, maxBoneDist) &&
-                                isVisible(bp.rightHand);
-                            const bool feetVisible = isVisible(entity.position + Vector3(0.f, 0.15f, 0.f));
-                            const bool upperBodyVisible = chestVisible || leftHandVisible || rightHandVisible;
-                            anyVisible |= upperBodyVisible || pelvisVisible || feetVisible;
-
-                            for (auto& seg : entity.bones) {
-                                const float height = (seg.a.y + seg.b.y) * 0.5f - entity.position.y;
-                                if (height >= 1.40f) seg.visible = entity.headVisible;
-                                else if (height >= 1.05f) seg.visible = upperBodyVisible;
-                                else if (height >= 0.65f) seg.visible = pelvisVisible;
-                                else seg.visible = feetVisible;
-                            }
-                        } else {
-                            for (auto& seg : entity.bones)
-                                seg.visible = anyVisible;
+                        for (auto& seg : entity.bones) {
+                            seg.visible = anyVisible;
+                            seg.startsVisible = anyVisible;
+                            seg.visibilitySplits[0] = 1.f;
+                            seg.visibilitySplits[1] = 1.f;
+                            seg.visibleFraction = anyVisible ? 1.f : 0.f;
                         }
                     }
 
@@ -6686,6 +6735,7 @@ void Update()
         UpdateLootPreview();
         UpdateGrenadePrediction();
     } catch (const std::exception& e) {
+        (void)e;
         DLOG("Update EXCEPTION #%d: %s", updateCount, e.what());
     } catch (...) {
         DLOG("Update SEH/UNKNOWN EXCEPTION #%d (AV caught by /EHa)", updateCount);
@@ -6901,6 +6951,7 @@ static void StartCameraWorker()
     g_cameraStop.store(false, std::memory_order_relaxed);
     g_cameraRunning.store(true, std::memory_order_release);
     g_cameraThread = std::thread([] {
+        VeoxInstallSeTranslator();
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         HANDLE timer = CreateWaitableTimerExW(
             nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -6928,6 +6979,7 @@ static void StartCameraWorker()
                 }
                 res = RefreshCameraStep();
             } catch (const std::exception& e) {
+                (void)e;
                 DLOG("CameraWorker: %s", e.what());
             } catch (...) {
                 DLOG("CameraWorker: unknown exception");
@@ -7166,16 +7218,19 @@ bool ProjectWorld(const Matrix4x4& viewProjection, const Vector3& world,
 
 BvhStatus GetBvhStatus()
 {
-    std::lock_guard<std::mutex> lock(g_bvhMutex);
-    const auto& bvh = g_bvhScene;
     BvhStatus s;
-    if (bvh) {
-        s.loaded = bvh->valid;
-        s.nodeCount = (uint32_t)bvh->nodes.size();
-        s.triCount = (uint32_t)bvh->tris.size();
-        s.path = bvh->loadedPath;
+    {
+        std::lock_guard<std::mutex> lock(g_bvhMutex);
+        const auto& bvh = g_bvhScene;
+        if (bvh) {
+            s.loaded = bvh->valid;
+            s.nodeCount = (uint32_t)bvh->nodes.size();
+            s.triCount = (uint32_t)bvh->tris.size();
+            s.path = bvh->loadedPath;
+        }
+        s.ignoredSurfaces = g_bvhIgnoreHistory.size();
     }
-    s.ignoredSurfaces = g_bvhIgnoreHistory.size();
+    s.active = s.loaded && IsBvhActiveForCurrentLocation(false);
     return s;
 }
 
@@ -7254,8 +7309,9 @@ void UndoVisibilitySurfaceIgnore()
 bool IsOccluded(const Vector3& origin, const Vector3& target, float tMin, bool checkDynamic,
                 bool targetInVehicle, int targetVehicleId)
 {
-    const auto bvh = LoadBvhSnapshot();
-    if (!bvh || !bvh->valid) return false;
+    if (!IsBvhActiveForCurrentLocation(false)) return false;
+    const auto visBvh = GetVisibilityBvh();
+    if (!visBvh.scene || !visBvh.scene->valid) return false;
     const CollisionBVH::Float3 o{ origin.x, origin.y, origin.z };
     const CollisionBVH::Float3 t{ target.x, target.y, target.z };
     const bool carCabinSolid = ConfigInstance.Player.CarCabinSolid;
@@ -7264,24 +7320,19 @@ bool IsOccluded(const Vector3& origin, const Vector3& target, float tMin, bool c
     const int  skipVeh2   = targetInVehicle ? targetVehicleId : 0;
     const bool skipVehicles =
         (localInVeh && localVehId <= 0) ||
-        targetInVehicle;
+        (targetInVehicle && targetVehicleId <= 0);
 
-    CollisionBVH::DynamicOccluders dynCopy;
-    const CollisionBVH::DynamicOccluders* dyn = nullptr;
-    if (checkDynamic) {
-        std::lock_guard<std::mutex> lock(g_dynOccludersMutex);
-        dynCopy = g_dynOccluders;
-        dyn = &dynCopy;
-    }
-    return CollisionBVH::IsOccluded(*bvh, o, t, dyn, carCabinSolid, tMin, localVehId, skipVeh2, skipVehicles);
+    const auto dynSnap = checkDynamic ? LoadDynamicOccluders() : nullptr;
+    return CollisionBVH::IsOccluded(*visBvh.scene, o, t, dynSnap.get(), carCabinSolid, tMin,
+        localVehId, skipVeh2, skipVehicles, visBvh.ignoredTriangles.get());
 }
 
 bool IsCameraOccluded(const Vector3& target, float tMin, bool checkDynamic,
                       bool targetInVehicle, int targetVehicleId)
 {
-    if (!IsBvhActiveForCurrentLocation()) return false;
-    const auto bvh = LoadBvhSnapshot();
-    if (!bvh || !bvh->valid) return false;
+    if (!IsBvhActiveForCurrentLocation(false)) return false;
+    const auto visBvh = GetVisibilityBvh();
+    if (!visBvh.scene || !visBvh.scene->valid) return false;
     RobRunCamera::CameraState cam{};
     if (!GetFreshCamera(cam)) {
         const auto snap = GetSnapshot();
@@ -7296,16 +7347,11 @@ bool IsCameraOccluded(const Vector3& target, float tMin, bool checkDynamic,
     const int  skipVeh2   = targetInVehicle ? targetVehicleId : 0;
     const bool skipVehicles =
         (localInVeh && localVehId <= 0) ||
-        targetInVehicle;
+        (targetInVehicle && targetVehicleId <= 0);
 
-    CollisionBVH::DynamicOccluders dynCopy;
-    const CollisionBVH::DynamicOccluders* dyn = nullptr;
-    if (checkDynamic) {
-        std::lock_guard<std::mutex> lock(g_dynOccludersMutex);
-        dynCopy = g_dynOccluders;
-        dyn = &dynCopy;
-    }
-    return CollisionBVH::IsOccluded(*bvh, o, t, dyn, carCabinSolid, tMin, localVehId, skipVeh2, skipVehicles);
+    const auto dynSnap = checkDynamic ? LoadDynamicOccluders() : nullptr;
+    return CollisionBVH::IsOccluded(*visBvh.scene, o, t, dynSnap.get(), carCabinSolid, tMin,
+        localVehId, skipVeh2, skipVehicles, visBvh.ignoredTriangles.get());
 }
 
 bool GetFreshFullMapVariance(Vector2& pos, float& rot, float& cameraSize)

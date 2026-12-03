@@ -2,6 +2,7 @@
 #include "pch.h"
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
 
 class Memory
 {
@@ -55,6 +56,12 @@ public:
 	 */
 	Memory();
 	~Memory();
+
+	/**
+	 * Loads vmm.dll, FTD3XX.dll, and leechcore.dll explicitly after startup
+	 * (instead of during static initialization before WinMain).
+	 */
+	bool LoadRuntime();
 
 	/**
 	* brief Initializes the DMA
@@ -376,7 +383,7 @@ public:
 	};
 
 	/*the FPGA handle*/
-	VMM_HANDLE vHandle = nullptr;
+	std::atomic<VMM_HANDLE> vHandle{ nullptr };
 	/*underlying LeechCore handle owned by vHandle (do not close)*/
 	std::atomic<HANDLE> lcHandle{ nullptr };
 };

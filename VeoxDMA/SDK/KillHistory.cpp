@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "json.hpp"
 #include "KillHistory.h"
 #include "Il2Cpp.h"
 #include "RobRunMemory.h"

@@ -319,6 +319,7 @@ bool ProjectWorld(const Matrix4x4& viewProjection, const Vector3& world,
 
 struct BvhStatus {
     bool loaded = false;
+    bool active = false;
     uint32_t nodeCount = 0;
     uint32_t triCount = 0;
     std::string path;

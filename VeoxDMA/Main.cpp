@@ -45,6 +45,8 @@ static HINSTANCE g_hInstance = nullptr;
 // violation is translated into a C++ exception the existing handlers print.
 // ---------------------------------------------------------------------------
 static std::mutex g_diagMutex;
+static FILE* g_diagFile = nullptr;
+static std::wstring g_diagPath;
 static std::atomic<const char*> g_stage{ "boot" };
 
 static void SetStage(const char* stage)
@@ -59,7 +61,17 @@ void VeoxSetStage(const char* stage)
 
 static void Diag(const char* fmt, ...);
 
-// Public form for other translation units (the ESP logs a snapshot probe).
+void VeoxCloseDiagLog()
+{
+	std::lock_guard<std::mutex> lock(g_diagMutex);
+	if (g_diagFile) {
+		fflush(g_diagFile);
+		fclose(g_diagFile);
+		g_diagFile = nullptr;
+	}
+}
+
+// Public form for other translation units (the overlay logs a snapshot probe).
 void VeoxDiag(const char* fmt, ...)
 {
 	char line[1024];
@@ -68,19 +80,22 @@ void VeoxDiag(const char* fmt, ...)
 	vsnprintf(line, sizeof(line), fmt, args);
 	va_end(args);
 
-	wchar_t exePath[MAX_PATH]{};
-	GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-	std::wstring path(exePath);
-	const auto pos = path.find_last_of(L"\\/");
-	if (pos != std::wstring::npos) path.resize(pos + 1);
-	path += L"veox-diag.log";
-
 	std::lock_guard<std::mutex> lock(g_diagMutex);
-	if (FILE* f = _wfopen(path.c_str(), L"a")) {
+	if (g_diagPath.empty()) {
+		wchar_t exePath[MAX_PATH]{};
+		GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+		g_diagPath.assign(exePath);
+		const auto pos = g_diagPath.find_last_of(L"\\/");
+		if (pos != std::wstring::npos) g_diagPath.resize(pos + 1);
+		g_diagPath += L"veox-diag.log";
+	}
+	if (!g_diagFile)
+		g_diagFile = _wfopen(g_diagPath.c_str(), L"a");
+	if (g_diagFile) {
 		SYSTEMTIME st{};
 		GetLocalTime(&st);
-		fprintf(f, "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, line);
-		fclose(f);
+		fprintf(g_diagFile, "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, line);
+		fflush(g_diagFile);
 	}
 	printf("%s\n", line);
 }
@@ -105,6 +120,11 @@ static void SeTranslator(unsigned int code, EXCEPTION_POINTERS* info)
 		GetCurrentThreadId());
 	Diag("%s", text);
 	throw std::runtime_error(text);
+}
+
+void VeoxInstallSeTranslator()
+{
+	_set_se_translator(SeTranslator);
 }
 
 static LONG WINAPI UnhandledCrashFilter(EXCEPTION_POINTERS* info)
@@ -390,6 +410,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 	Diag("=== VeoxDMA starting (pid %lu) ===", GetCurrentProcessId());
 	DLOG("=== WinMain entry ===");
 
+	SetStage("runtime-dlls");
+	if (!TargetProcess.LoadRuntime())
+	{
+		MessageBoxA(nullptr,
+			"Required DMA libraries were not found next to VeoxDMA.exe.\n\n"
+			"Place vmm.dll, leechcore.dll and FTD3XX.dll in the same folder "
+			"as VeoxDMA.exe.",
+			"VeoxDMA - Missing Runtime",
+			MB_OK | MB_ICONERROR | MB_TOPMOST);
+		VeoxCloseDiagLog();
+		return 1;
+	}
+
 	// Apply saved settings before starting background threads or drawing the menu.
 	SetStage("config");
 	ConfigFile::Load();
@@ -564,6 +597,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 	RobRunReader::Shutdown();
 	HouseExport::Stop();
 	KillHistory::Stop();
+	VeoxCloseDiagLog();
 	g_shutdownComplete.store(true, std::memory_order_release);
 	return result;
 }

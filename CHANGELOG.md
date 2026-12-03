@@ -1,0 +1,38 @@
+# Changelog
+
+## 2026-12-02
+
+### Visibility, Skeleton & Occlusion
+- **Smooth per-bone visibility transitions:** Added temporal colour fading and feathered cover-edge split blending along partially occluded limbs in the player overlay renderer, keyed by stable bone-pair segment IDs (`Skeleton::BoneSegment::id`) so limb drop-outs or reorders never smear visibility across bones.
+- **Improved bone visibility sampling:** Upgraded `SampleBoneVisibilityCached()` to 3-step binary edge refinement and added `visibleFraction` tracking per segment.
+- **Accurate vehicle & smoke occlusion:**
+  - Added live vehicle yaw extraction (`ReadVehicleYaw()`) across cars, helicopters, and generic vehicles with a per-class field cache reset cleanly on reattach.
+  - Fixed world-to-local vehicle OBB yaw rotation sign in `CollisionBVH` and used conservative symmetric bounds when yaw is unavailable so angled vehicles do not cast phantom occlusion walls.
+  - Restricted grenade smoke occlusion to settled smoke clouds (`isActiveSmoke`) rather than mid-flight or non-smoke grenades.
+  - Added `BvhStatus::active` gating so targeting and auto-fire visibility checks only apply on maps matching the loaded BVH geometry, and respected ignored surfaces consistently across `IsOccluded()` and `IsCameraOccluded()`.
+- **Higher rig stability & faster rebuilds:** Increased per-pass skeleton rebuild budget (`1 -> 3`), preserved intact skeletons during brief view-dictionary misses (with a 2.5 s timeout instead of blinking out), refined crown/head anchor heights, and tightened standing/crouch/vehicle fallback bone heights in `AimController`.
+
+### Stability & Thread Safety
+- **Eliminated worker data races:**
+  - Converted `g_writeBlockedUntil` in `AimController` and `Memory::vHandle` in `Memory` to `std::atomic`.
+  - Replaced the non-atomic concurrent struct copy on `g_nativeCamBuf` in `RobRunReader` with mutex-guarded camera snapshots.
+  - Added `ConfigInstances::ConfigMutex` (`std::shared_mutex`) around config serialization and reload.
+- **Full worker SEH fault coverage:** Exposed `VeoxInstallSeTranslator()` and installed it on all background threads (reader, world, camera, targeting, recoil, and web radar) so access violations log cleanly instead of terminating the process.
+- **Deferred runtime DLL loading:** Moved `vmm.dll` / `leechcore.dll` / `FTD3XX.dll` loading out of static initialization into `Memory::LoadRuntime()` called from `WinMain` after console and crash handlers are active.
+- **Reattach cache hygiene:** Moved vehicle rotation and grenade physics field caches to file-scope state cleared in `RobRunWorld::Init()`.
+- **Persistent diagnostics log:** Kept `veox-diag.log` open on a cached handle with `fflush()` under `g_diagMutex` instead of reopening and closing the file on every log call.
+
+### Performance & Web Radar
+- **Zero-copy dynamic occluders:** Switched `g_dynOccluders` to `std::shared_ptr<const CollisionBVH::DynamicOccluders>`, removing per-ray mutex-locked `std::vector` heap copies from `IsOccluded()` and `IsCameraOccluded()`.
+- **AABB-pruned BVH queries:** Replaced linear node and triangle scans in `CollisionBVH::CollectCoplanarSurface()` and Web Radar `/api/bvh` with AABB-pruned tree DFS (`CollisionBVH::QueryBox()`).
+- **Non-blocking Web Radar HTTP & hardened auth:**
+  - Moved HTTP request handling off the accept loop into bounded worker threads (`max 16`) so slow clients cannot stall other requests or SSE streams.
+  - Added `HttpOnly; SameSite=Strict` `veox_sid` session cookies on `/r/<password>/` (redirecting to `/` to keep passwords out of the URL bar while retaining `/r/<password>/...` compatibility) and disabled wildcard `Access-Control-Allow-Origin: *` when password auth is enabled.
+
+### Build, Storage & Packaging
+- **Faster builds & smaller object files:**
+  - Moved all config JSON serialization out of `Config/*.h` headers into `Config/ConfigSerialization.cpp` and removed the 932 KB `json.hpp` from `Pch.h` (reducing `.obj` sizes by 66–81%: `Backdrop.obj` 8.45 MB -> 1.62 MB, `ConfigFile.obj` 8.80 MB -> 2.00 MB, `FovChanger.obj` 8.98 MB -> 2.19 MB, `AimController.obj` 10.24 MB -> 3.45 MB).
+  - Replaced the 3.87 MB `UI/font.h` header with embedded Win32 `RCDATA` TTF resources (`UI/VeoxFonts.rc` + `UI/fonts/*.ttf`, 639 KB compiled resource).
+- **Clean compiler output:** Suppressed third-party `C4200` spam from `vmmdll.h` / `leechcore.h`, fixed Release `LOG(...)` macro expansion, and resolved format/narrowing warnings across `Memory.cpp`, `Vector.cpp`, and `RobRunReader.cpp`.
+- **Standardized profile storage:** Moved user configs from `C:\VeoxDMA\RobRun` to `%LOCALAPPDATA%\VeoxDMA\RobRun` (matching Web Radar and history storage) with automatic one-time non-destructive copy of legacy `.json` profiles.
+- **Project & repo cleanup:** Removed stale `Win32` solution/project configs, unified Debug/Release output name to `VeoxDMA.exe`, fixed `_CONSOLE` -> `_WINDOWS` define, updated `Instructions.md` and `.gitignore`, and removed ~162 MB of untracked release archives and stale logs from the repository root.

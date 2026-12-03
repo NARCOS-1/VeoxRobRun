@@ -9,6 +9,13 @@ void VeoxDiag(const char* fmt, ...);
 // Names the stage the process is in, so a fault line can say where it died.
 void VeoxSetStage(const char* stage);
 
+// Installs the process SEH -> C++ exception translator on the calling thread.
+// Must be invoked once at the entry of every worker thread.
+void VeoxInstallSeTranslator();
+
+// Flushes and closes the persistent veox-diag.log file handle on shutdown.
+void VeoxCloseDiagLog();
+
 // Set true to bring back the one-shot memory probes used to find the cargo and
 // item layouts. Off by default so the console stays clean.
 inline constexpr bool kProbes = false;

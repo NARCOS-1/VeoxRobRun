@@ -70,6 +70,7 @@ struct Entity {
     int rarity = -1;            // RarityItem enum from the description: 0 none, 1..6 tiers
     float yaw = 0.f;
     bool hasYaw = false;
+    bool isActiveSmoke = false;
 };
 
 enum class KeyDoorGroup { Gold, Purple };

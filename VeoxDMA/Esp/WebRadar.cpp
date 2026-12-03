@@ -1,5 +1,8 @@
 #include "pch.h"
 #include "WebRadar.h"
+#include "json.hpp"
+using json = nlohmann::json;
+#include "Misc/Diag.h"
 #include "WebRadarHtml.h"
 #include "MapSpriteData.h"
 #include "Radar.h"
@@ -39,6 +42,7 @@ namespace {
 
 std::atomic<bool> g_serverRunning{ false };
 std::atomic<int> g_activeStreams{ 0 };
+std::atomic<int> g_activeHttpWorkers{ 0 };
 std::thread g_serverThread;
 std::atomic<int> g_serverPort{ 8888 };
 std::mutex g_socketMutex;
@@ -49,6 +53,7 @@ constexpr std::size_t kPasswordBytes = 16;
 struct AccessSettings {
 	bool required = true;
 	std::string password;
+	std::string sessionToken;
 };
 std::mutex g_accessMutex;
 AccessSettings g_access;
@@ -120,15 +125,15 @@ bool LoadAccessLocked()
 				data.contains("password") && data["password"].is_string()) {
 				const auto& password = data["password"].get_ref<const std::string&>();
 				if (ValidPassword(password)) {
-					g_access = { data["requirePassword"].get<bool>(), password };
+					g_access = { data["requirePassword"].get<bool>(), password, GeneratePassword() };
 					return true;
 				}
 			}
 		}
 	}
 
-	AccessSettings defaults{ true, GeneratePassword() };
-	if (defaults.password.empty() || !SaveAccessLocked(defaults)) return false;
+	AccessSettings defaults{ true, GeneratePassword(), GeneratePassword() };
+	if (defaults.password.empty() || defaults.sessionToken.empty() || !SaveAccessLocked(defaults)) return false;
 	g_access = std::move(defaults);
 	return true;
 }
@@ -144,6 +149,8 @@ void DisconnectClientsLocked()
 
 bool ApplyAccessLocked(AccessSettings settings)
 {
+	if (settings.sessionToken.empty())
+		settings.sessionToken = GeneratePassword();
 	if (!SaveAccessLocked(settings)) return false;
 	g_access = std::move(settings);
 	DisconnectClientsLocked();
@@ -169,19 +176,63 @@ int ParseWorkbenchRange(std::string_view query)
 	return 0;
 }
 
-bool AuthorizeTarget(SOCKET client, std::string_view method, std::string& target, bool& passwordRequired)
+bool ConstantTimeEquals(std::string_view a, std::string_view b)
 {
+	if (a.size() != b.size() || a.empty()) return false;
+	unsigned diff = 0;
+	for (std::size_t i = 0; i < a.size(); ++i)
+		diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+	return diff == 0;
+}
+
+std::string ExtractSessionCookie(std::string_view headers)
+{
+	std::size_t pos = 0;
+	while (pos < headers.size()) {
+		const std::size_t nl = headers.find('\n', pos);
+		std::string_view line = (nl == std::string_view::npos)
+			? headers.substr(pos) : headers.substr(pos, nl - pos);
+		if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+		pos = (nl == std::string_view::npos) ? headers.size() : nl + 1;
+		if (line.size() < 7) continue;
+		if (_strnicmp(line.data(), "Cookie:", 7) != 0) continue;
+		std::string_view val = line.substr(7);
+		while (!val.empty()) {
+			while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+			const std::size_t semi = val.find(';');
+			const std::string_view pair = (semi == std::string_view::npos) ? val : val.substr(0, semi);
+			constexpr std::string_view kPrefix = "veox_sid=";
+			if (pair.starts_with(kPrefix))
+				return std::string(pair.substr(kPrefix.size()));
+			if (semi == std::string_view::npos) break;
+			val.remove_prefix(semi + 1);
+		}
+	}
+	return {};
+}
+
+bool AuthorizeTarget(SOCKET client, std::string_view method, std::string& target,
+	std::string_view sessionCookie, bool& passwordRequired, std::string& issueSessionCookie)
+{
+	issueSessionCookie.clear();
 	std::lock_guard<std::mutex> lock(g_accessMutex);
 	passwordRequired = g_access.required;
 	if (passwordRequired) {
+		const bool cookieOk = !g_access.sessionToken.empty() &&
+			ConstantTimeEquals(sessionCookie, g_access.sessionToken);
 		const std::size_t end = kPasswordPath.size() + g_access.password.size();
-		if (g_access.password.empty() || !target.starts_with(kPasswordPath) || target.size() <= end || target[end] != '/')
+		const bool pathHasPrefix = !g_access.password.empty() &&
+			target.starts_with(kPasswordPath) && target.size() > end && target[end] == '/';
+		const bool pathOk = pathHasPrefix &&
+			ConstantTimeEquals(std::string_view(target).substr(kPasswordPath.size(), g_access.password.size()),
+				g_access.password);
+		if (pathOk) {
+			target.erase(0, end);
+			if (target == "/" && method == "GET" && !g_access.sessionToken.empty())
+				issueSessionCookie = g_access.sessionToken;
+		} else if (!cookieOk) {
 			return false;
-		unsigned difference = 0;
-		for (std::size_t i = 0; i < g_access.password.size(); ++i)
-			difference |= static_cast<unsigned char>(target[kPasswordPath.size() + i] ^ g_access.password[i]);
-		if (difference != 0) return false;
-		target.erase(0, end);
+		}
 	}
 
 	const std::string_view request = target;
@@ -191,9 +242,10 @@ bool AuthorizeTarget(SOCKET client, std::string_view method, std::string& target
 		if (route == "/api/stream" || route == "/api/state") {
 			const int range = ParseWorkbenchRange(request.substr(separator + 1));
 			if (range > 0) {
-				if (route == "/api/stream")
-					g_clients.at(client) = range;
-				else
+				auto it = g_clients.find(client);
+				if (route == "/api/stream" && it != g_clients.end())
+					it->second = range;
+				else if (route == "/api/state")
 					g_workbenchPollsUntil[range] = GetTickCount64() + 2000;
 			}
 		}
@@ -211,11 +263,12 @@ void CloseClient(SOCKET client)
 	g_clientsClosed.notify_all();
 }
 
-bool ReadRequestTarget(SOCKET client, std::string& method, std::string& target)
+bool ReadRequestTarget(SOCKET client, std::string& method, std::string& target, std::string& sessionCookie)
 {
+	sessionCookie.clear();
 	char buffer[4096];
 	std::size_t used = 0;
-	const auto deadline = GetTickCount64() + 2000;
+	const auto deadline = GetTickCount64() + 1500;
 	while (used < sizeof(buffer)) {
 		const auto now = GetTickCount64();
 		if (now >= deadline) return false;
@@ -223,13 +276,19 @@ bool ReadRequestTarget(SOCKET client, std::string& method, std::string& target)
 		setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&remainingMs), sizeof(remainingMs));
 		const int read = recv(client, buffer + used, static_cast<int>(sizeof(buffer) - used), 0);
 		if (read <= 0) return false;
-		const char* newline = std::find(buffer + used, buffer + used + read, '\n');
-		used += read;
-		if (newline == buffer + used) continue;
-		std::istringstream line(std::string(buffer, static_cast<std::size_t>(newline - buffer)));
+		used += static_cast<std::size_t>(read);
+		std::string_view view(buffer, used);
+		const std::size_t hdrEnd = view.find("\r\n\r\n");
+		if (hdrEnd == std::string_view::npos && used < sizeof(buffer)) continue;
+		const std::size_t nl = view.find('\n');
+		if (nl == std::string_view::npos) return false;
+		std::istringstream line(std::string(view.substr(0, nl)));
 		std::string protocol, extra;
-		return (line >> method >> target >> protocol) && !(line >> extra) && target.starts_with('/') &&
-			(protocol == "HTTP/1.1" || protocol == "HTTP/1.0");
+		if (!(line >> method >> target >> protocol) || (line >> extra) || !target.starts_with('/') ||
+			(protocol != "HTTP/1.1" && protocol != "HTTP/1.0"))
+			return false;
+		sessionCookie = ExtractSessionCookie(view.substr(nl + 1, (hdrEnd == std::string_view::npos ? used : hdrEnd) - (nl + 1)));
+		return true;
 	}
 	return false;
 }
@@ -1298,6 +1357,7 @@ std::shared_ptr<const std::string> GetStatePayload(StreamFrameCache* streamCache
 // ---------------------------------------------------------------------------
 void RunSseClient(SOCKET client, std::shared_ptr<StreamFrameCache> streamCache)
 {
+	VeoxInstallSeTranslator();
 	struct Guard {
 		SOCKET s;
 		~Guard() {
@@ -1343,8 +1403,282 @@ void RunSseClient(SOCKET client, std::shared_ptr<StreamFrameCache> streamCache)
 // ---------------------------------------------------------------------------
 // Worker Thread: Lightweight HTTP 1.1 + SSE Web Server
 // ---------------------------------------------------------------------------
+void HandleHttpClient(SOCKET client, std::shared_ptr<StreamFrameCache> streamCache)
+{
+	VeoxInstallSeTranslator();
+	struct WorkerGuard {
+		~WorkerGuard() { g_activeHttpWorkers.fetch_sub(1, std::memory_order_relaxed); }
+	} workerGuard;
+
+	bool authorized = false;
+	try {
+		// Disable Nagle's algorithm so small state frames flush immediately
+		int nodelay = 1;
+		setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+
+		DWORD timeoutMs = 2000;
+		setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
+
+		std::string method, path, sessionCookie, issueCookie;
+		bool passwordRequired = true;
+		authorized = ReadRequestTarget(client, method, path, sessionCookie) &&
+			AuthorizeTarget(client, method, path, sessionCookie, passwordRequired, issueCookie);
+		if (!authorized) {
+			CloseClient(client);
+			return;
+		}
+
+		const std::string corsHeader = passwordRequired ? "" : "Access-Control-Allow-Origin: *\r\n";
+
+		if (!issueCookie.empty()) {
+			const std::string redirect =
+				"HTTP/1.1 302 Found\r\n"
+				"Location: /\r\n"
+				"Set-Cookie: veox_sid=" + issueCookie + "; Path=/; HttpOnly; SameSite=Strict\r\n"
+				"Cache-Control: no-store\r\n"
+				"Referrer-Policy: no-referrer\r\n"
+				"Content-Length: 0\r\n"
+				"Connection: close\r\n\r\n";
+			SendAll(client, redirect.data(), redirect.size());
+			CloseClient(client);
+			return;
+		}
+
+		if (method == "OPTIONS") {
+			const std::string resp =
+				"HTTP/1.1 204 No Content\r\n"
+				+ corsHeader +
+				"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+				"Access-Control-Allow-Headers: Content-Type\r\n"
+				"Content-Length: 0\r\n"
+				"Connection: close\r\n\r\n";
+			SendAll(client, resp.data(), resp.size());
+			CloseClient(client);
+			return;
+		}
+
+		// Root SPA
+		if (path == "/" || path == "/index.html" || path.empty()) {
+			const std::string& body = GetWebRadarHtml();
+			const std::string header =
+				"HTTP/1.1 200 OK\r\n"
+				"Content-Type: text/html; charset=utf-8\r\n"
+				"Content-Length: " + std::to_string(body.size()) + "\r\n"
+				"Cache-Control: no-store\r\n"
+				"Referrer-Policy: no-referrer\r\n"
+				+ corsHeader +
+				"Connection: close\r\n\r\n";
+			if (SendAll(client, header.data(), header.size()))
+				SendAll(client, body.data(), body.size());
+		}
+		// High-speed 50 Hz SSE Stream
+		else if (path.rfind("/api/stream", 0) == 0) {
+			if (g_activeStreams.load(std::memory_order_relaxed) < 8) {
+				g_activeStreams.fetch_add(1, std::memory_order_relaxed);
+				try {
+					std::thread(RunSseClient, client, streamCache).detach();
+				} catch (...) {
+					g_activeStreams.fetch_sub(1, std::memory_order_relaxed);
+					throw;
+				}
+				return; // ownership transferred to SSE thread
+			} else {
+				const std::string busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+				SendAll(client, busy.data(), busy.size());
+			}
+		}
+		// One-shot / fallback JSON state
+		else if (path.rfind("/api/state", 0) == 0) {
+			StateVersions versions;
+			const auto body = GetStatePayload(nullptr, true, versions);
+			const std::string header =
+				"HTTP/1.1 200 OK\r\n"
+				"Content-Type: application/json; charset=utf-8\r\n"
+				"Content-Length: " + std::to_string(body->size()) + "\r\n"
+				"Cache-Control: no-store\r\n"
+				+ corsHeader +
+				"Connection: close\r\n\r\n";
+			if (SendAll(client, header.data(), header.size()))
+				SendAll(client, body->data(), body->size());
+		}
+		// Embedded 2-pass map sprites (/sprites/<name>.png)
+		else if (path.rfind("/sprites/", 0) == 0) {
+			std::string spriteName = path.substr(9);
+			const auto q = spriteName.find('?');
+			if (q != std::string::npos) spriteName.resize(q);
+			const std::uint8_t* ptr = nullptr;
+			std::size_t sz = 0;
+			if (LookupEmbeddedSprite(spriteName, ptr, sz) && ptr && sz > 0) {
+				const std::string header =
+					"HTTP/1.1 200 OK\r\n"
+					"Content-Type: image/png\r\n"
+					"Content-Length: " + std::to_string(sz) + "\r\n"
+					+ (passwordRequired ? "Cache-Control: no-store\r\n" : "Cache-Control: public, max-age=86400\r\n")
+					+ corsHeader +
+					"Connection: close\r\n\r\n";
+				if (SendAll(client, header.data(), header.size()))
+					SendAll(client, reinterpret_cast<const char*>(ptr), sz);
+			} else {
+				const std::string nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+				SendAll(client, nf.data(), nf.size());
+			}
+		}
+		// Switch active map
+		else if (path.rfind("/api/setmap", 0) == 0) {
+			const auto pos = path.find("name=");
+			if (pos != std::string::npos) {
+				std::string rawName = path.substr(pos + 5);
+				const auto amp = rawName.find('&');
+				if (amp != std::string::npos) rawName.resize(amp);
+				const std::string name = UrlDecode(rawName);
+				if (name.empty()) {
+					Radar::RequestAutoMap();
+				} else {
+					const auto& files = Radar::GetMapFiles();
+					const auto it = std::find(files.begin(), files.end(), name);
+					if (it != files.end())
+						Radar::RequestSetMap(static_cast<int>(it - files.begin()));
+				}
+			}
+			const std::string body = "{\"status\":\"ok\"}";
+			const std::string header =
+				"HTTP/1.1 200 OK\r\n"
+				"Content-Type: application/json\r\n"
+				"Content-Length: " + std::to_string(body.size()) + "\r\n"
+				"Cache-Control: no-store\r\n"
+				+ corsHeader +
+				"Connection: close\r\n\r\n";
+			if (SendAll(client, header.data(), header.size()))
+				SendAll(client, body.data(), body.size());
+		}
+		// BVH 2D collision wall contours (AABB-pruned tree query)
+		else if (path == "/api/bvh") {
+			json lines = json::array();
+			const auto scene = RobRunReader::GetBvhScene();
+			const auto snap = RobRunReader::GetSnapshot();
+
+			if (scene && scene->valid && !scene->tris.empty()) {
+				const float centerY = snap ? snap->localPosition.y : 0.f;
+				constexpr float range = 180.f;
+				constexpr float rangeSq = range * range;
+				constexpr float yRange = 8.0f;
+				const float cx = snap ? snap->localPosition.x : 0.f;
+				const float cz = snap ? snap->localPosition.z : 0.f;
+
+				const CollisionBVH::Float3 qMin{ cx - range, centerY - yRange, cz - range };
+				const CollisionBVH::Float3 qMax{ cx + range, centerY + yRange, cz + range };
+
+				int count = 0;
+				CollisionBVH::QueryBox(*scene, qMin, qMax, [&](const CollisionBVH::Triangle& tri) -> bool {
+					const float midY = (tri.v0.y + tri.v1.y + tri.v2.y) * 0.3333f;
+					if (std::abs(midY - centerY) > yRange) return true;
+
+					const float midX = (tri.v0.x + tri.v1.x + tri.v2.x) * 0.3333f;
+					const float midZ = (tri.v0.z + tri.v1.z + tri.v2.z) * 0.3333f;
+					const float dx = midX - cx, dz = midZ - cz;
+					if (dx * dx + dz * dz > rangeSq) return true;
+
+					const CollisionBVH::Float3 e1 = tri.v1 - tri.v0;
+					const CollisionBVH::Float3 e2 = tri.v2 - tri.v0;
+					const CollisionBVH::Float3 n = CollisionBVH::cross(e1, e2);
+					const float len = std::sqrt(CollisionBVH::dot(n, n));
+					if (len < 1e-6f) return true;
+					if (std::abs(n.y / len) > 0.65f) return true;
+
+					lines.push_back({ tri.v0.x, tri.v0.z, tri.v1.x, tri.v1.z });
+					lines.push_back({ tri.v1.x, tri.v1.z, tri.v2.x, tri.v2.z });
+					lines.push_back({ tri.v2.x, tri.v2.z, tri.v0.x, tri.v0.z });
+					return (++count <= 1200);
+				});
+			}
+
+			const std::string body = lines.dump();
+			const std::string header =
+				"HTTP/1.1 200 OK\r\n"
+				"Content-Type: application/json\r\n"
+				"Content-Length: " + std::to_string(body.size()) + "\r\n"
+				"Cache-Control: no-store\r\n"
+				+ corsHeader +
+				"Connection: close\r\n\r\n";
+			if (SendAll(client, header.data(), header.size()))
+				SendAll(client, body.data(), body.size());
+		}
+		// Cached map image binary (/maps/<filename>)
+		else if (path.rfind("/maps/", 0) == 0) {
+			std::string filename = path.substr(6);
+			const auto q = filename.find('?');
+			if (q != std::string::npos) filename.resize(q);
+			filename = UrlDecode(filename);
+
+			bool allowed = !filename.empty() &&
+				filename.find("..") == std::string::npos &&
+				filename.find('/') == std::string::npos &&
+				filename.find('\\') == std::string::npos &&
+				filename.find(':') == std::string::npos &&
+				filename.find('\0') == std::string::npos;
+			if (allowed) {
+				const auto& knownMaps = Radar::GetMapFiles();
+				allowed = std::find(knownMaps.begin(), knownMaps.end(), filename) != knownMaps.end();
+			}
+
+			std::shared_ptr<const std::vector<char>> data;
+			if (allowed) {
+				{
+					std::lock_guard<std::mutex> lk(g_mapCacheMutex);
+					auto it = g_mapFileCache.find(filename);
+					if (it != g_mapFileCache.end())
+						data = it->second;
+				}
+				if (!data) {
+					const std::filesystem::path fullPath = Radar::GetMapsDirectory() / filename;
+					std::ifstream f(fullPath, std::ios::binary | std::ios::ate);
+					if (f.is_open()) {
+						const std::streamoff rawSize = f.tellg();
+						constexpr std::streamoff kMaxMapBytes = 32 * 1024 * 1024;
+						if (rawSize > 0 && rawSize <= kMaxMapBytes) {
+							f.seekg(0, std::ios::beg);
+							auto buf = std::make_shared<std::vector<char>>(static_cast<std::size_t>(rawSize));
+							if (f.read(buf->data(), rawSize)) {
+								std::lock_guard<std::mutex> lk(g_mapCacheMutex);
+								g_mapFileCache[filename] = buf;
+								data = buf;
+							}
+						}
+					}
+				}
+			}
+
+			if (data && !data->empty()) {
+				const std::string header =
+					"HTTP/1.1 200 OK\r\n"
+					"Content-Type: image/png\r\n"
+					"Content-Length: " + std::to_string(data->size()) + "\r\n"
+					+ (passwordRequired ? "Cache-Control: no-store\r\n" : "Cache-Control: public, max-age=3600\r\n")
+					+ corsHeader +
+					"Connection: close\r\n\r\n";
+				if (SendAll(client, header.data(), header.size()))
+					SendAll(client, data->data(), data->size());
+			} else {
+				const std::string nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+				SendAll(client, nf.data(), nf.size());
+			}
+		} else {
+			const std::string nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+			SendAll(client, nf.data(), nf.size());
+		}
+	} catch (...) {
+		if (authorized) {
+			constexpr std::string_view error = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+			SendAll(client, error.data(), error.size());
+		}
+	}
+
+	CloseClient(client);
+}
+
 void RunServerLoop(int port)
 {
+	VeoxInstallSeTranslator();
 	const auto streamCache = std::make_shared<StreamFrameCache>();
 	WSADATA wsaData{};
 	if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
@@ -1416,258 +1750,28 @@ void RunServerLoop(int port)
 		SOCKET client = accept(activeListen, (sockaddr*)&clientAddr, &clientAddrLen);
 		if (client == INVALID_SOCKET) continue;
 
-		bool authorized = false;
-		try {
-			{
-				std::lock_guard<std::mutex> lock(g_accessMutex);
-				if (!g_serverRunning.load()) {
-					closesocket(client);
-					continue;
-				}
-				g_clients.emplace(client, 0);
-			}
-
-			// Disable Nagle's algorithm so small state frames flush immediately
-			int nodelay = 1;
-			setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
-
-			DWORD timeoutMs = 2000;
-			setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
-
-			std::string method, path;
-			bool passwordRequired = true;
-			authorized = ReadRequestTarget(client, method, path) && AuthorizeTarget(client, method, path, passwordRequired);
-			if (!authorized) {
-				CloseClient(client);
+		{
+			std::lock_guard<std::mutex> lock(g_accessMutex);
+			if (!g_serverRunning.load()) {
+				closesocket(client);
 				continue;
 			}
-
-			if (method == "OPTIONS") {
-				const std::string resp =
-					"HTTP/1.1 204 No Content\r\n"
-					"Access-Control-Allow-Origin: *\r\n"
-					"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-					"Access-Control-Allow-Headers: Content-Type\r\n"
-					"Content-Length: 0\r\n"
-					"Connection: close\r\n\r\n";
-				SendAll(client, resp.data(), resp.size());
-				CloseClient(client);
-				continue;
-			}
-
-			// Root SPA
-			if (path == "/" || path == "/index.html" || path.empty()) {
-				const std::string& body = GetWebRadarHtml();
-				const std::string header =
-					"HTTP/1.1 200 OK\r\n"
-					"Content-Type: text/html; charset=utf-8\r\n"
-					"Content-Length: " + std::to_string(body.size()) + "\r\n"
-					"Cache-Control: no-store\r\n"
-					"Referrer-Policy: no-referrer\r\n"
-					"Access-Control-Allow-Origin: *\r\n"
-					"Connection: close\r\n\r\n";
-				if (SendAll(client, header.data(), header.size()))
-					SendAll(client, body.data(), body.size());
-			}
-			// High-speed 50 Hz SSE Stream
-			else if (path.rfind("/api/stream", 0) == 0) {
-				if (g_activeStreams.load(std::memory_order_relaxed) < 8) {
-					g_activeStreams.fetch_add(1, std::memory_order_relaxed);
-					try {
-					std::thread(RunSseClient, client, streamCache).detach();
-					} catch (...) {
-						g_activeStreams.fetch_sub(1, std::memory_order_relaxed);
-						throw;
-					}
-					continue; // ownership transferred to SSE thread
-				} else {
-					const std::string busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-					SendAll(client, busy.data(), busy.size());
-				}
-			}
-			// One-shot / fallback JSON state
-			else if (path.rfind("/api/state", 0) == 0) {
-				StateVersions versions;
-				const auto body = GetStatePayload(nullptr, true, versions);
-				const std::string header =
-					"HTTP/1.1 200 OK\r\n"
-					"Content-Type: application/json; charset=utf-8\r\n"
-					"Content-Length: " + std::to_string(body->size()) + "\r\n"
-					"Cache-Control: no-store\r\n"
-					"Access-Control-Allow-Origin: *\r\n"
-					"Connection: close\r\n\r\n";
-				if (SendAll(client, header.data(), header.size()))
-					SendAll(client, body->data(), body->size());
-			}
-			// Embedded 2-pass map sprites (/sprites/<name>.png)
-			else if (path.rfind("/sprites/", 0) == 0) {
-				std::string spriteName = path.substr(9);
-				const auto q = spriteName.find('?');
-				if (q != std::string::npos) spriteName.resize(q);
-				const std::uint8_t* ptr = nullptr;
-				std::size_t sz = 0;
-				if (LookupEmbeddedSprite(spriteName, ptr, sz) && ptr && sz > 0) {
-					const std::string header =
-						"HTTP/1.1 200 OK\r\n"
-						"Content-Type: image/png\r\n"
-						"Content-Length: " + std::to_string(sz) + "\r\n"
-						+ (passwordRequired ? "Cache-Control: no-store\r\n" : "Cache-Control: public, max-age=86400\r\n") +
-						"Access-Control-Allow-Origin: *\r\n"
-						"Connection: close\r\n\r\n";
-					if (SendAll(client, header.data(), header.size()))
-						SendAll(client, reinterpret_cast<const char*>(ptr), sz);
-				} else {
-					const std::string nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-					SendAll(client, nf.data(), nf.size());
-				}
-			}
-			// Switch active map
-			else if (path.rfind("/api/setmap", 0) == 0) {
-				const auto pos = path.find("name=");
-				if (pos != std::string::npos) {
-					std::string rawName = path.substr(pos + 5);
-					const auto amp = rawName.find('&');
-					if (amp != std::string::npos) rawName.resize(amp);
-					const std::string name = UrlDecode(rawName);
-					if (name.empty()) {
-						Radar::RequestAutoMap();
-					} else {
-						const auto& files = Radar::GetMapFiles();
-						const auto it = std::find(files.begin(), files.end(), name);
-						if (it != files.end())
-							Radar::RequestSetMap(static_cast<int>(it - files.begin()));
-					}
-				}
-				const std::string body = "{\"status\":\"ok\"}";
-				const std::string header =
-					"HTTP/1.1 200 OK\r\n"
-					"Content-Type: application/json\r\n"
-					"Content-Length: " + std::to_string(body.size()) + "\r\n"
-					"Cache-Control: no-store\r\n"
-					"Access-Control-Allow-Origin: *\r\n"
-					"Connection: close\r\n\r\n";
-				if (SendAll(client, header.data(), header.size()))
-					SendAll(client, body.data(), body.size());
-			}
-			// BVH 2D collision wall contours
-			else if (path == "/api/bvh") {
-				json lines = json::array();
-				const auto scene = RobRunReader::GetBvhScene();
-				const auto snap = RobRunReader::GetSnapshot();
-
-				if (scene && scene->valid && !scene->tris.empty()) {
-					const float centerY = snap ? snap->localPosition.y : 0.f;
-					constexpr float range = 180.f;
-					constexpr float rangeSq = range * range;
-					const float cx = snap ? snap->localPosition.x : 0.f;
-					const float cz = snap ? snap->localPosition.z : 0.f;
-
-					int count = 0;
-					for (const auto& tri : scene->tris) {
-						const float midY = (tri.v0.y + tri.v1.y + tri.v2.y) * 0.3333f;
-						if (std::abs(midY - centerY) > 8.0f) continue;
-
-						const float midX = (tri.v0.x + tri.v1.x + tri.v2.x) * 0.3333f;
-						const float midZ = (tri.v0.z + tri.v1.z + tri.v2.z) * 0.3333f;
-						const float dx = midX - cx, dz = midZ - cz;
-						if (dx * dx + dz * dz > rangeSq) continue;
-
-						const CollisionBVH::Float3 e1 = tri.v1 - tri.v0;
-						const CollisionBVH::Float3 e2 = tri.v2 - tri.v0;
-						const CollisionBVH::Float3 n = CollisionBVH::cross(e1, e2);
-						const float len = std::sqrt(CollisionBVH::dot(n, n));
-						if (len < 1e-6f) continue;
-						if (std::abs(n.y / len) > 0.65f) continue;
-
-						lines.push_back({ tri.v0.x, tri.v0.z, tri.v1.x, tri.v1.z });
-						lines.push_back({ tri.v1.x, tri.v1.z, tri.v2.x, tri.v2.z });
-						lines.push_back({ tri.v2.x, tri.v2.z, tri.v0.x, tri.v0.z });
-						if (++count > 1200) break;
-					}
-				}
-
-				const std::string body = lines.dump();
-				const std::string header =
-					"HTTP/1.1 200 OK\r\n"
-					"Content-Type: application/json\r\n"
-					"Content-Length: " + std::to_string(body.size()) + "\r\n"
-					"Cache-Control: no-store\r\n"
-					"Access-Control-Allow-Origin: *\r\n"
-					"Connection: close\r\n\r\n";
-				if (SendAll(client, header.data(), header.size()))
-					SendAll(client, body.data(), body.size());
-			}
-			// Cached map image binary (/maps/<filename>)
-			else if (path.rfind("/maps/", 0) == 0) {
-				std::string filename = path.substr(6);
-				const auto q = filename.find('?');
-				if (q != std::string::npos) filename.resize(q);
-				filename = UrlDecode(filename);
-
-				bool allowed = !filename.empty() &&
-					filename.find("..") == std::string::npos &&
-					filename.find('/') == std::string::npos &&
-					filename.find('\\') == std::string::npos &&
-					filename.find(':') == std::string::npos &&
-					filename.find('\0') == std::string::npos;
-				if (allowed) {
-					const auto& knownMaps = Radar::GetMapFiles();
-					allowed = std::find(knownMaps.begin(), knownMaps.end(), filename) != knownMaps.end();
-				}
-
-				std::shared_ptr<const std::vector<char>> data;
-				if (allowed) {
-					{
-						std::lock_guard<std::mutex> lk(g_mapCacheMutex);
-						auto it = g_mapFileCache.find(filename);
-						if (it != g_mapFileCache.end())
-							data = it->second;
-					}
-					if (!data) {
-						const std::filesystem::path fullPath = Radar::GetMapsDirectory() / filename;
-						std::ifstream f(fullPath, std::ios::binary | std::ios::ate);
-						if (f.is_open()) {
-							const std::streamoff rawSize = f.tellg();
-							constexpr std::streamoff kMaxMapBytes = 32 * 1024 * 1024;
-							if (rawSize > 0 && rawSize <= kMaxMapBytes) {
-								f.seekg(0, std::ios::beg);
-								auto buf = std::make_shared<std::vector<char>>(static_cast<std::size_t>(rawSize));
-								if (f.read(buf->data(), rawSize)) {
-									std::lock_guard<std::mutex> lk(g_mapCacheMutex);
-									g_mapFileCache[filename] = buf;
-									data = buf;
-								}
-							}
-						}
-					}
-				}
-
-				if (data && !data->empty()) {
-					const std::string header =
-						"HTTP/1.1 200 OK\r\n"
-						"Content-Type: image/png\r\n"
-						"Content-Length: " + std::to_string(data->size()) + "\r\n"
-					+ (passwordRequired ? "Cache-Control: no-store\r\n" : "Cache-Control: public, max-age=3600\r\n") +
-						"Access-Control-Allow-Origin: *\r\n"
-						"Connection: close\r\n\r\n";
-					if (SendAll(client, header.data(), header.size()))
-						SendAll(client, data->data(), data->size());
-				} else {
-					const std::string nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-					SendAll(client, nf.data(), nf.size());
-				}
-			} else {
-				const std::string nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-				SendAll(client, nf.data(), nf.size());
-			}
-		} catch (...) {
-			if (authorized) {
-				constexpr std::string_view error = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-				SendAll(client, error.data(), error.size());
-			}
+			g_clients.emplace(client, 0);
 		}
 
-		CloseClient(client);
+		if (g_activeHttpWorkers.load(std::memory_order_relaxed) < 16) {
+			g_activeHttpWorkers.fetch_add(1, std::memory_order_relaxed);
+			try {
+				std::thread(HandleHttpClient, client, streamCache).detach();
+			} catch (...) {
+				g_activeHttpWorkers.fetch_sub(1, std::memory_order_relaxed);
+				CloseClient(client);
+			}
+		} else {
+			constexpr std::string_view busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+			SendAll(client, busy.data(), busy.size());
+			CloseClient(client);
+		}
 	}
 
 	CloseListenSocket();

@@ -41,7 +41,7 @@ static std::wstring PickConfigPath(bool save)
 #include "../Overlay/Backdrop.h"
 #include "imgui_internal.h"
 #include "imgui_settings.h"
-#include "font.h"
+#include "VeoxFontsRes.h"
 #include "textures.h"
 #include <d3d11.h>
 #include <wincodec.h>
@@ -4885,12 +4885,38 @@ void Init()
 	ImFontConfig cfg;
 	cfg.FontDataOwnedByAtlas = false;
 
-	font::inter_medium_widget = io.Fonts->AddFontFromMemoryTTF(inter_medium, sizeof(inter_medium), 14.5f, &cfg, glyphRanges);
-	font::inter_medium_small = io.Fonts->AddFontFromMemoryTTF(inter_medium, sizeof(inter_medium), 12.5f, &cfg, glyphRanges);
-	font::inter_medium_big = io.Fonts->AddFontFromMemoryTTF(inter_bold, sizeof(inter_bold), 21.f, &cfg, glyphRanges);
-	font::inter_bold = io.Fonts->AddFontFromMemoryTTF(inter_bold, sizeof(inter_bold), 15.f, &cfg, glyphRanges);
-	font::icomoon = io.Fonts->AddFontFromMemoryTTF(icomoon, sizeof(icomoon), 17.f, &cfg, glyphRanges);
-	font::icomoon_default = io.Fonts->AddFontFromMemoryTTF(icomoon, sizeof(icomoon), 20.f, &cfg, glyphRanges);
+	auto loadResFont = [](int resId, void*& outData, int& outSize) -> bool {
+		outData = nullptr;
+		outSize = 0;
+		HMODULE mod = GetModuleHandleW(nullptr);
+		HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(resId), RT_RCDATA);
+		if (!res) return false;
+		const DWORD sz = SizeofResource(mod, res);
+		HGLOBAL mem = LoadResource(mod, res);
+		if (!mem || sz == 0) return false;
+		void* ptr = LockResource(mem);
+		if (!ptr) return false;
+		outData = ptr;
+		outSize = static_cast<int>(sz);
+		return true;
+	};
+
+	void* interMedPtr = nullptr; int interMedSize = 0;
+	void* interBoldPtr = nullptr; int interBoldSize = 0;
+	void* icomoonPtr = nullptr; int icomoonSize = 0;
+
+	if (loadResFont(IDR_FONT_INTER_MEDIUM, interMedPtr, interMedSize)) {
+		font::inter_medium_widget = io.Fonts->AddFontFromMemoryTTF(interMedPtr, interMedSize, 14.5f, &cfg, glyphRanges);
+		font::inter_medium_small = io.Fonts->AddFontFromMemoryTTF(interMedPtr, interMedSize, 12.5f, &cfg, glyphRanges);
+	}
+	if (loadResFont(IDR_FONT_INTER_BOLD, interBoldPtr, interBoldSize)) {
+		font::inter_medium_big = io.Fonts->AddFontFromMemoryTTF(interBoldPtr, interBoldSize, 21.f, &cfg, glyphRanges);
+		font::inter_bold = io.Fonts->AddFontFromMemoryTTF(interBoldPtr, interBoldSize, 15.f, &cfg, glyphRanges);
+	}
+	if (loadResFont(IDR_FONT_ICOMOON, icomoonPtr, icomoonSize)) {
+		font::icomoon = io.Fonts->AddFontFromMemoryTTF(icomoonPtr, icomoonSize, 17.f, &cfg, glyphRanges);
+		font::icomoon_default = io.Fonts->AddFontFromMemoryTTF(icomoonPtr, icomoonSize, 20.f, &cfg, glyphRanges);
+	}
 
 	if (font::inter_medium_widget)
 		io.FontDefault = font::inter_medium_widget;

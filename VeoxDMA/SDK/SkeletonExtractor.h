@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
@@ -13,32 +14,57 @@ namespace Skeleton {
 using Vec = Vector3;
 struct BoneSegment {
     Vec a, b;
+    // Stable bone-pair key ((jointA << 32) | jointB) so temporal render-side
+    // visibility smoothing tracks the exact same limb even if segments reorder.
+    std::uint64_t id = 0;
     bool visible = true;
     bool startsVisible = true;
     // Each split is a fraction along a -> b. A split at 1 means the colour
     // stays the same through the end of the segment.
     float visibilitySplits[2] = { 1.f, 1.f };
+    // Fraction [0..1] of this bone segment currently visible to the camera.
+    float visibleFraction = 1.f;
 };
 
 template <typename IsVisible>
-void SampleBoneVisibility(BoneSegment& segment, IsVisible isVisible)
+void SampleBoneVisibilityCached(BoneSegment& segment, bool visA, bool visB,
+    IsVisible isVisible, bool sampleMidpoint = true)
 {
-    const bool samples[] = {
-        isVisible(segment.a),
-        isVisible(Vec::Lerp(segment.a, segment.b, 0.5f)),
-        isVisible(segment.b)
-    };
-    segment.visible = samples[0] || samples[1] || samples[2];
-    segment.startsVisible = samples[0];
+    segment.startsVisible = visA;
     segment.visibilitySplits[0] = 1.f;
     segment.visibilitySplits[1] = 1.f;
+
+    if (!sampleMidpoint) {
+        segment.visible = visA || visB;
+        if (visA != visB) {
+            float lo = 0.f;
+            float hi = 1.f;
+            for (int step = 0; step < 3; ++step) {
+                const float mid = (lo + hi) * 0.5f;
+                if (isVisible(Vec::Lerp(segment.a, segment.b, mid)) == visA)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            const float split = (lo + hi) * 0.5f;
+            segment.visibilitySplits[0] = split;
+            segment.visibleFraction = visA ? split : (1.f - split);
+        } else {
+            segment.visibleFraction = visA ? 1.f : 0.f;
+        }
+        return;
+    }
+
+    const bool visMid = isVisible(Vec::Lerp(segment.a, segment.b, 0.5f));
+    const bool samples[3] = { visA, visMid, visB };
+    segment.visible = visA || visMid || visB;
 
     int splitCount = 0;
     for (int half = 0; half < 2; ++half) {
         if (samples[half] == samples[half + 1]) continue;
         float lo = half * 0.5f;
         float hi = lo + 0.5f;
-        for (int step = 0; step < 2; ++step) {
+        for (int step = 0; step < 3; ++step) {
             const float mid = (lo + hi) * 0.5f;
             if (isVisible(Vec::Lerp(segment.a, segment.b, mid)) == samples[half])
                 lo = mid;
@@ -47,6 +73,25 @@ void SampleBoneVisibility(BoneSegment& segment, IsVisible isVisible)
         }
         segment.visibilitySplits[splitCount++] = (lo + hi) * 0.5f;
     }
+
+    float frac = 0.f;
+    float prev = 0.f;
+    bool curVis = visA;
+    for (int i = 0; i < splitCount; ++i) {
+        if (curVis) frac += (segment.visibilitySplits[i] - prev);
+        prev = segment.visibilitySplits[i];
+        curVis = !curVis;
+    }
+    if (curVis) frac += (1.f - prev);
+    segment.visibleFraction = std::clamp(frac, 0.f, 1.f);
+}
+
+template <typename IsVisible>
+void SampleBoneVisibility(BoneSegment& segment, IsVisible isVisible, bool sampleMidpoint = true)
+{
+    const bool visA = isVisible(segment.a);
+    const bool visB = isVisible(segment.b);
+    SampleBoneVisibilityCached(segment, visA, visB, isVisible, sampleMidpoint);
 }
 
 inline bool IsValidBone(const Vec& point, const Vec& root, float maxDist = 3.0f)
@@ -109,6 +154,7 @@ struct RigLayout {
     std::int32_t rightShoulder = -1, rightElbow = -1, rightHand = -1;
     std::int32_t leftHip = -1, leftKnee = -1, leftFoot = -1;
     std::int32_t rightHip = -1, rightKnee = -1, rightFoot = -1;
+    bool headIsCrown = false;
 };
 
 struct AimBone {

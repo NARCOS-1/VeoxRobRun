@@ -52,7 +52,10 @@
 #ifdef min
 #undef min
 #endif
+#pragma warning(push)
+#pragma warning(disable: 4200)
 #include <vmmdll.h>
+#pragma warning(pop)
 #ifndef NDEBUG
 #define DEBUG_INFO
 #endif
@@ -60,11 +63,9 @@
 #define LOG(fmt, ...) std::printf(fmt, ##__VA_ARGS__)
 #define LOGW(fmt, ...) std::wprintf(fmt, ##__VA_ARGS__)
 #else
-#define LOG
-#define LOGW
+#define LOG(...) ((void)0)
+#define LOGW(...) ((void)0)
 #endif
-#include "json.hpp"
-using json = nlohmann::json;
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "vmm.lib")
 #pragma comment(lib, "leechcore.lib")

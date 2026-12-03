@@ -69,14 +69,18 @@ struct VehicleOBB {
     // Precomputed by InitCache() when dynamic occluders refresh (~2 Hz) so
     // per-ray occlusion checks avoid redundant sin/cos and reject distant OBBs
     // via a cheap segment-sphere test.
-    float cosNegYaw = 1.0f;
-    float sinNegYaw = 0.0f;
+    // Unity left-handed Y-up yaw: forward = (sin(yaw), 0, cos(yaw)),
+    // right = (cos(yaw), 0, -sin(yaw)). World -> local inverse uses +yaw:
+    //   lx =  rel.x * cos(yaw) - rel.z * sin(yaw)
+    //   lz =  rel.x * sin(yaw) + rel.z * cos(yaw)
+    float cosYaw = 1.0f;
+    float sinYaw = 0.0f;
     float boundRadiusSq = 0.0f;
     bool cacheValid = false;
 
     void InitCache() {
-        cosNegYaw = std::cos(-yawRad);
-        sinNegYaw = std::sin(-yawRad);
+        cosYaw = std::cos(yawRad);
+        sinYaw = std::sin(yawRad);
         boundRadiusSq = halfExtents.x * halfExtents.x +
                         halfExtents.y * halfExtents.y +
                         halfExtents.z * halfExtents.z;
@@ -344,8 +348,8 @@ inline bool RayVehicleOBB(
     const Float3& orig, const Float3& dir,
     const VehicleOBB& v, float tMax, bool carCabinSolid, float tMin = 0.20f)
 {
-    const float cosY = v.cacheValid ? v.cosNegYaw : std::cos(-v.yawRad);
-    const float sinY = v.cacheValid ? v.sinNegYaw : std::sin(-v.yawRad);
+    const float cosY = v.cacheValid ? v.cosYaw : std::cos(v.yawRad);
+    const float sinY = v.cacheValid ? v.sinYaw : std::sin(v.yawRad);
 
     const Float3 rel = orig - v.center;
     const Float3 localOrig = {
@@ -404,6 +408,10 @@ inline bool TraceStatic(const Scene& scene, const Float3& origin, const Float3& 
                 if (RayTriangle(origin, d, scene.tris[i], closest, t, tMin)) {
                     if (hasSurfaces && i < surfSize) {
                         const uint16_t surf = scene.surfaceTypes[i];
+                        if (surf == Surface_HouseGlass) {
+                            // House glass windows are visually see-through
+                            continue;
+                        }
                         if (surf == Surface_VehicleGlass && !carCabinSolid) {
                             // Vehicle glass see-through allowed when car cabin solid mode is disabled
                             continue;
@@ -479,19 +487,33 @@ inline std::vector<uint32_t> CollectCoplanarSurface(const Scene& scene, const Se
     };
 
     std::vector<uint32_t> candidates;
-    for (const BVHNode& node : scene.nodes) {
-        if (!node.isLeaf() ||
-            node.aabbMin.x > hit.point.x + radius || node.aabbMax.x < hit.point.x - radius ||
-            node.aabbMin.y > hit.point.y + radius || node.aabbMax.y < hit.point.y - radius ||
-            node.aabbMin.z > hit.point.z + radius || node.aabbMax.z < hit.point.z - radius)
-            continue;
-
-        for (uint32_t i = node.triStart(); i < node.triStart() + node.triCount(); ++i) {
-            if (i == hit.triangleIndex) continue;
-            if (i < scene.surfaceTypes.size() && scene.surfaceTypes[i] != hit.surface) continue;
-            const Triangle& tri = scene.tris[i];
-            if (onPlane(tri.v0) && onPlane(tri.v1) && onPlane(tri.v2))
-                candidates.push_back(i);
+    if (!scene.nodes.empty()) {
+        const float qMinX = hit.point.x - radius, qMaxX = hit.point.x + radius;
+        const float qMinY = hit.point.y - radius, qMaxY = hit.point.y + radius;
+        const float qMinZ = hit.point.z - radius, qMaxZ = hit.point.z + radius;
+        uint32_t stack[128];
+        int sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0) {
+            const BVHNode& node = scene.nodes[stack[--sp]];
+            if (node.aabbMin.x > qMaxX || node.aabbMax.x < qMinX ||
+                node.aabbMin.y > qMaxY || node.aabbMax.y < qMinY ||
+                node.aabbMin.z > qMaxZ || node.aabbMax.z < qMinZ)
+                continue;
+            if (node.isLeaf()) {
+                for (uint32_t i = node.triStart(); i < node.triStart() + node.triCount(); ++i) {
+                    if (i == hit.triangleIndex) continue;
+                    if (i < scene.surfaceTypes.size() && scene.surfaceTypes[i] != hit.surface) continue;
+                    const Triangle& tri = scene.tris[i];
+                    if (onPlane(tri.v0) && onPlane(tri.v1) && onPlane(tri.v2))
+                        candidates.push_back(i);
+                }
+            } else {
+                if (sp < 126) {
+                    stack[sp++] = node.right();
+                    stack[sp++] = node.left();
+                }
+            }
         }
     }
 
@@ -509,6 +531,37 @@ inline std::vector<uint32_t> CollectCoplanarSurface(const Scene& scene, const Se
         }
     }
     return surface;
+}
+
+// AABB-pruned BVH query invoking fn(tri) for each triangle intersecting [qMin, qMax].
+// Stop early when fn returns false.
+template <typename Fn>
+inline void QueryBox(const Scene& scene, const Float3& qMin, const Float3& qMax, Fn&& fn)
+{
+    if (!scene.valid || scene.nodes.empty()) return;
+    uint32_t stack[128];
+    int sp = 0;
+    stack[sp++] = 0;
+    while (sp > 0) {
+        const BVHNode& node = scene.nodes[stack[--sp]];
+        if (node.aabbMin.x > qMax.x || node.aabbMax.x < qMin.x ||
+            node.aabbMin.y > qMax.y || node.aabbMax.y < qMin.y ||
+            node.aabbMin.z > qMax.z || node.aabbMax.z < qMin.z)
+            continue;
+        if (node.isLeaf()) {
+            const uint32_t start = node.triStart();
+            const uint32_t end = start + node.triCount();
+            for (uint32_t i = start; i < end; ++i) {
+                if (!fn(scene.tris[i]))
+                    return;
+            }
+        } else {
+            if (sp < 126) {
+                stack[sp++] = node.right();
+                stack[sp++] = node.left();
+            }
+        }
+    }
 }
 
 inline bool TraceSegment(const Scene& scene, const Float3& origin, const Float3& target, SegmentHit& hit)
@@ -563,8 +616,8 @@ inline bool IsOccluded(
                 if (dot(closest, closest) > rSq)
                     continue;
 
-                const float cosY = v.cacheValid ? v.cosNegYaw : std::cos(-v.yawRad);
-                const float sinY = v.cacheValid ? v.sinNegYaw : std::sin(-v.yawRad);
+                const float cosY = v.cacheValid ? v.cosYaw : std::cos(v.yawRad);
+                const float sinY = v.cacheValid ? v.sinYaw : std::sin(v.yawRad);
                 const Float3 lo = { rel.x * cosY - rel.z * sinY, rel.y, rel.x * sinY + rel.z * cosY };
                 // Skip vehicles the ray originates inside (self-occlusion)
                 if (std::abs(lo.x) <= v.halfExtents.x &&

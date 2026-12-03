@@ -8,6 +8,7 @@
 #include "WeaponSprites.h"
 #include "CharacterMesh.h"
 #include "DebugLog.h"
+#include "Misc/Perf.h"
 #include "../ImGUI/imgui.h"
 #include <cfloat>
 #include <chrono>
@@ -591,6 +592,19 @@ void DrawPlayers()
 	if (!snapshot) {
 		RobRunReader::ReportRenderState(false, FLT_MAX);
 		return;
+	}
+	if (snapshot->battleModel > 0x10000 && snapshot->battleEntities > 0x10000 && snapshot->stampUs != 0) {
+		const auto renderUs = Perf::StartTimer();
+		if (renderUs >= snapshot->stampUs) {
+			const auto age = renderUs - snapshot->stampUs;
+			Perf::Record(Perf::Metric::SnapshotAge, age);
+			static thread_local std::uint64_t lastStaleStamp = 0;
+			if (age > 50'000 && lastStaleStamp != snapshot->stampUs) {
+				const auto point = Perf::TraceAt(renderUs);
+				Perf::TraceInterval(Perf::TraceOp::StalePlayerSnapshot, point, renderUs, 0, nullptr, age);
+				lastStaleStamp = snapshot->stampUs;
+			}
+		}
 	}
 
 	Matrix4x4 viewProjection{};

@@ -131,6 +131,98 @@ struct BonePoints {
     std::uint32_t available = 0;
 };
 
+struct PoseVisibility {
+    bool head;
+    bool any;
+};
+
+template <typename IsVisible>
+PoseVisibility SamplePoseVisibility(std::vector<BoneSegment>& bones, const BonePoints& points,
+    const Vec& root, bool inVehicle, int rayCount, IsVisible isVisible)
+{
+    const float maxBoneDist = inVehicle ? 12.f : 4.5f;
+    const Vec head = points.hasHead && IsValidBone(points.head, root, maxBoneDist)
+        ? points.head : root + Vec(0.f, inVehicle ? 1.20f : 1.69f, 0.f);
+    const auto setUniformVisibility = [](BoneSegment& segment, bool visible) {
+        segment.visible = visible;
+        segment.startsVisible = visible;
+        segment.visibilitySplits[0] = 1.f;
+        segment.visibilitySplits[1] = 1.f;
+        segment.visibleFraction = visible ? 1.f : 0.f;
+    };
+    bool headVisible = false;
+    if (rayCount > 6 && !bones.empty()) {
+        // Reuse rays for shared joint endpoints within this pose.
+        struct JointVisibility { int x, y, z; bool visible; };
+        static thread_local std::vector<JointVisibility> joints;
+        joints.clear();
+        const auto sampleJoint = [&](const Vec& point) {
+            const int x = static_cast<int>(std::lround(point.x * 100.f));
+            const int y = static_cast<int>(std::lround(point.y * 100.f));
+            const int z = static_cast<int>(std::lround(point.z * 100.f));
+            for (const auto& joint : joints) {
+                if (joint.x == x && joint.y == y && joint.z == z)
+                    return joint.visible;
+            }
+            const bool visible = isVisible(point);
+            joints.push_back({ x, y, z, visible });
+            return visible;
+        };
+
+        headVisible = sampleJoint(head);
+        bool anyVisible = headVisible;
+        bool sampledSegments = false;
+        for (auto& segment : bones) {
+            if (!IsValidBoneSegment(segment.a, segment.b, root, maxBoneDist)) {
+                setUniformVisibility(segment, false);
+                continue;
+            }
+            const bool startVisible = sampleJoint(segment.a);
+            const bool endVisible = sampleJoint(segment.b);
+            SampleBoneVisibilityCached(segment, startVisible, endVisible, isVisible);
+            anyVisible |= segment.visible;
+            sampledSegments = true;
+        }
+        if (sampledSegments)
+            return { headVisible, anyVisible };
+    } else {
+        headVisible = isVisible(head);
+    }
+
+    const Vec chest = points.hasChest && IsValidBone(points.chest, root, maxBoneDist)
+        ? points.chest : root + Vec(0.f, inVehicle ? 0.85f : 1.25f, 0.f);
+    const bool chestVisible = isVisible(chest);
+    const bool sampleRegions = rayCount >= 4 && rayCount <= 6 && !bones.empty();
+    bool torsoVisible = chestVisible;
+    bool pelvisVisible = false;
+    bool feetVisible = false;
+    if (sampleRegions) {
+        const Vec pelvis = points.hasPelvis && IsValidBone(points.pelvis, root, maxBoneDist)
+            ? points.pelvis : root + Vec(0.f, inVehicle ? 0.55f : 0.85f, 0.f);
+        pelvisVisible = isVisible(pelvis);
+        feetVisible = isVisible(root + Vec(0.f, 0.15f, 0.f));
+        if (rayCount == 6) {
+            if (IsValidBone(points.leftHand, root, maxBoneDist))
+                torsoVisible |= isVisible(points.leftHand);
+            if (IsValidBone(points.rightHand, root, maxBoneDist))
+                torsoVisible |= isVisible(points.rightHand);
+        }
+    }
+    const bool anyVisible = headVisible || torsoVisible || pelvisVisible || feetVisible;
+    for (auto& segment : bones) {
+        bool visible = anyVisible;
+        if (sampleRegions) {
+            const float height = (segment.a.y + segment.b.y) * 0.5f - root.y;
+            if (height >= 1.40f) visible = headVisible;
+            else if (height >= 1.05f) visible = torsoVisible;
+            else if (height >= 0.65f) visible = pelvisVisible;
+            else visible = feetVisible;
+        }
+        setUniformVisibility(segment, visible);
+    }
+    return { headVisible, anyVisible };
+}
+
 using ReadFn = std::function<bool(uint64_t, void*, std::size_t)>;
 
 // Everything about a rig that stays constant while the character exists:

@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "Memory.h"
 #include "ConfigInstance.h"
+#include "Misc/Perf.h"
 
 #include <atomic>
 #include <thread>
@@ -58,8 +59,7 @@ void Memory::ResetProcess()
 		current_process = CurrentProcessInformation{};
 		Modules.clear();
 	}
-	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire))
-		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_ALL, 1);
+	RefreshProcessesFast("reset_process");
 }
 
 bool Memory::DumpMemoryMap(bool debug)
@@ -348,7 +348,7 @@ DWORD Memory::GetPidFromName(std::string process_name)
 	// With -norefresh active, refresh the process list on attach/reattach so
 	// games started after VeoxDMA are discovered immediately.
 	if (!PROCESS_INITIALIZED.load(std::memory_order_acquire))
-		RefreshProcessesFast();
+		RefreshProcessesFast("process_lookup");
 	DWORD pid = 0;
 	VMMDLL_PidGetFromName(this->vHandle, (LPSTR)process_name.c_str(), &pid);
 	return pid;
@@ -1100,32 +1100,46 @@ bool Memory::ReadPhysicalFast(uint64_t pa, void* buffer, size_t size) const
 
 void Memory::RefreshMemCachePartial() const
 {
-	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire))
+	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire)) {
+		const Perf::Timer perf(Perf::Metric::DataCacheRefresh);
+		const Perf::TraceSpan trace(Perf::TraceOp::PartialDataRefresh, 0, "world_tick");
 		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_MEM_PARTIAL, 1);
+	}
 }
 
 void Memory::RefreshTlbCachePartial() const
 {
-	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire))
+	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire)) {
+		const Perf::Timer perf(Perf::Metric::TlbCacheRefresh);
+		const Perf::TraceSpan trace(Perf::TraceOp::PartialTlbRefresh, 0, "world_tick");
 		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_TLB_PARTIAL, 1);
+	}
 }
 
-void Memory::RefreshAllCaches() const
+void Memory::RefreshAllCaches(const char* reason) const
 {
 	VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire);
 	if (!vh) return;
-	VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_MEM, 1);
-	VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_TLB, 1);
+	{
+		const Perf::TraceSpan trace(Perf::TraceOp::FullDataRefresh, 0, reason);
+		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_MEM, 1);
+	}
+	{
+		const Perf::TraceSpan trace(Perf::TraceOp::FullTlbRefresh, 0, reason);
+		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_FREQ_TLB, 1);
+	}
 }
 
-void Memory::RefreshProcessesFast() const
+void Memory::RefreshProcessesFast(const char* reason) const
 {
 	// Under -norefresh, FREQ_FAST/FREQ_MEDIUM alone can re-parse stale cached
 	// kernel process-list pages unless MEM + TLB caches are flushed too.
 	// REFRESH_ALL flushes memory, TLB, and process lists together. Only called
 	// during attach/reattach or when the reader has no live updating entities.
-	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire))
+	if (VMM_HANDLE vh = this->vHandle.load(std::memory_order_acquire)) {
+		const Perf::TraceSpan trace(Perf::TraceOp::ProcessRefresh, 0, reason);
 		VMMDLL_ConfigSet(vh, VMMDLL_OPT_REFRESH_ALL, 1);
+	}
 }
 
 VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle()
@@ -1169,7 +1183,12 @@ void Memory::PrepareScatterRead(VMMDLL_SCATTER_HANDLE handle, uint64_t address, 
 		return;
 	if (!(address > 0x10000 && address < 0x7FFFFFFFFFFF))
 		return;
-	VMMDLL_Scatter_PrepareEx(handle, address, static_cast<DWORD>(size), static_cast<PBYTE>(buffer), bytesRead);
+	const auto trace = Perf::TracePoseAt();
+	const auto requestSize = static_cast<DWORD>(size);
+	const bool ok = VMMDLL_Scatter_PrepareEx(handle, address, requestSize, static_cast<PBYTE>(buffer), bytesRead) != 0;
+	if (trace.us != 0)
+		Perf::TraceInterval(Perf::TraceOp::ScatterPrepare, trace, Perf::NowUs(), 500, ok ? nullptr : "failed");
+	Perf::RecordScatterRequest(requestSize, ok);
 }
 
 bool Memory::AddScatterWriteRequest(VMMDLL_SCATTER_HANDLE handle, uint64_t address, void* buffer, size_t size)
@@ -1203,14 +1222,8 @@ bool Memory::ExecuteScatterWrite(VMMDLL_SCATTER_HANDLE handle)
 }
 bool Memory::ExecuteScatterRead(VMMDLL_SCATTER_HANDLE handle)
 {
-	if (!handle)
-		return false;
 	const int pid = this->GetPID();
-	if (pid <= 0)
-		return false;
-	const bool ok = VMMDLL_Scatter_ExecuteRead(handle) != 0;
-	VMMDLL_Scatter_Clear(handle, pid, kFreshReadFlags);
-	return ok;
+	return pid > 0 && ExecuteReadScatter(handle, pid);
 }
 bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle, int pid)
 {
@@ -1221,7 +1234,15 @@ bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle, int pid)
 	if (pid == 0)
 		return false;
 
+	const auto startedUs = Perf::StartTimer();
+	const auto trace = Perf::TraceAt(startedUs);
 	const bool ok = VMMDLL_Scatter_ExecuteRead(handle) != 0;
+	if (startedUs != 0) {
+		const auto endUs = Perf::NowUs();
+		Perf::RecordScatterExecution(Perf::Metric::FreshScatter, endUs - startedUs, ok);
+		Perf::TraceInterval(Perf::TraceOp::FreshScatterRead, trace, endUs, 1'000, ok ? nullptr : "failed");
+	}
+	const Perf::TraceSpan clear(Perf::TraceOp::ScatterClear, 500, "fresh");
 	VMMDLL_Scatter_Clear(handle, pid, kFreshReadFlags);
 	return ok;
 }
@@ -1276,7 +1297,15 @@ bool Memory::ExecuteScatterReadCached(VMMDLL_SCATTER_HANDLE handle)
 	const int pid = this->GetPID();
 	if (pid <= 0)
 		return false;
+	const auto startedUs = Perf::StartTimer();
+	const auto trace = Perf::TraceAt(startedUs);
 	const bool ok = VMMDLL_Scatter_ExecuteRead(handle) != 0;
+	if (startedUs != 0) {
+		const auto endUs = Perf::NowUs();
+		Perf::RecordScatterExecution(Perf::Metric::CachedScatter, endUs - startedUs, ok);
+		Perf::TraceInterval(Perf::TraceOp::CachedScatterRead, trace, endUs, 1'000, ok ? nullptr : "failed");
+	}
+	const Perf::TraceSpan clear(Perf::TraceOp::ScatterClear, 500, "cached");
 	VMMDLL_Scatter_Clear(handle, pid, 0);
 	return ok;
 }

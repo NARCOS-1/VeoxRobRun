@@ -404,7 +404,7 @@ bool Keyboard::InitKeyboard()
 
 	// Refresh the VMM process table under -norefresh so winlogon.exe and its
 	// export directory resolve reliably on Windows 10.
-	TargetProcess.RefreshProcessesFast();
+	TargetProcess.RefreshProcessesFast("keyboard_init");
 
 	int chosenPid = 0;
 	for (int pid : TargetProcess.GetPidListFromName("winlogon.exe"))

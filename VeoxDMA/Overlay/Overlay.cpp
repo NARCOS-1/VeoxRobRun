@@ -3,6 +3,7 @@
 #include "OverlayNotify.h"
 #include "ConfigInstance.h"
 #include "Misc/Diag.h"
+#include "Misc/Perf.h"
 #include "Input/InputManager.h"
 #include "../Aim/AimController.h"
 #include "ImGUI/imgui.h"
@@ -811,6 +812,11 @@ int Run(HINSTANCE instance, const wchar_t* title, const wchar_t* windowClass,
 #endif
 
 	MSG msg{};
+	Perf::SetTraceWorker(Perf::TraceWorker::Render);
+	std::uint64_t previousFrameUs = 0;
+	Perf::TracePoint previousFrame;
+	int previousFrameCap = -1;
+	const char* previousPresentMode = nullptr;
 	while (msg.message != WM_QUIT)
 	{
 		while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
@@ -822,6 +828,23 @@ int Run(HINSTANCE instance, const wchar_t* title, const wchar_t* windowClass,
 		}
 		if (msg.message == WM_QUIT)
 			break;
+
+		const auto frameUs = Perf::StartTimer();
+		if (frameUs != 0 && previousFrameUs != 0) {
+			Perf::Record(Perf::Metric::FrameInterval, frameUs - previousFrameUs);
+			Perf::TraceInterval(Perf::TraceOp::FrameGap, previousFrame, frameUs, 20'000);
+		}
+		previousFrameUs = frameUs;
+		previousFrame = Perf::TraceAt(frameUs);
+		if (previousFrame.us != 0) {
+			const auto* presentMode = PresentModeName();
+			if (g_frameCap != previousFrameCap || presentMode != previousPresentMode) {
+				Perf::TraceInterval(Perf::TraceOp::FrameCap, previousFrame, frameUs, 0,
+					presentMode, static_cast<std::uint64_t>(g_frameCap));
+				previousFrameCap = g_frameCap;
+				previousPresentMode = presentMode;
+			}
+		}
 
 		const auto& config = ConfigInstance.Overlay;
 		// Keep actions paused through the release frame and still sample
@@ -873,8 +896,13 @@ int Run(HINSTANCE instance, const wchar_t* title, const wchar_t* windowClass,
 		SyncOverlayWindowChrome(hWnd);
 		ApplyPendingResize(hWnd);
 
-		if (callbacks.tick) callbacks.tick();
+		if (callbacks.tick) {
+			const Perf::TraceSpan tick(Perf::TraceOp::OverlayTick, 5'000);
+			callbacks.tick();
+		}
 
+		const auto drawUs = Perf::StartTimer();
+		const auto drawTrace = Perf::TraceAt(drawUs);
 		ImGui_ImplDX11_NewFrame();
 		ImGui_ImplWin32_NewFrame();
 		ImGui::NewFrame();
@@ -908,6 +936,15 @@ int Run(HINSTANCE instance, const wchar_t* title, const wchar_t* windowClass,
 			g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
 			g_context->ClearRenderTargetView(g_rtv, clear);
 			ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+		}
+		if (drawUs != 0) {
+			const auto endUs = Perf::NowUs();
+			Perf::Record(Perf::Metric::OverlayDraw, endUs - drawUs);
+			Perf::TraceInterval(Perf::TraceOp::OverlayDraw, drawTrace, endUs, 5'000);
+		}
+		if (g_rtv && g_context && g_swapChain) {
+			const Perf::Timer present(Perf::Metric::OverlayPresent);
+			const Perf::TraceSpan trace(Perf::TraceOp::OverlayPresent, 5'000);
 			g_swapChain->Present(0, 0);
 		}
 		WaitForFrameCap();

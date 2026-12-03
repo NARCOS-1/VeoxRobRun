@@ -12,6 +12,7 @@
 #include "../Overlay/Overlay.h"
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <unordered_set>
 
@@ -455,6 +456,21 @@ static std::unordered_set<int> DrawWorkbenchLabels(const RobRunWorld::PlotState&
 	return drawn;
 }
 
+static std::string DespawnCountdown(std::uint64_t deadline, std::uint64_t now)
+{
+	if (deadline <= now) return {};
+	const auto remaining = deadline - now;
+	const auto seconds = static_cast<unsigned long long>(remaining / 1000 + (remaining % 1000 != 0));
+	char label[40];
+	if (seconds >= 3600) {
+		std::snprintf(label, sizeof(label), "Despawn %llu:%02llu:%02llu",
+			seconds / 3600, (seconds / 60) % 60, seconds % 60);
+	} else {
+		std::snprintf(label, sizeof(label), "Despawn %llu:%02llu", seconds / 60, seconds % 60);
+	}
+	return label;
+}
+
 void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 {
 	if (!ConfigInstance.World.Enabled)
@@ -853,6 +869,9 @@ void DrawWorldEntities(const RobRunReader::Snapshot* snapshot)
 			const ImU32 nameCol = filterOn ? RarityColorU32(nameRarity) : markerCol;
 			drawLine(label, nameCol);
 		}
+
+		if (entity.despawn.localDeadlineMs > nowMs)
+			drawLine(DespawnCountdown(entity.despawn.localDeadlineMs, nowMs), IM_COL32(235, 235, 235, 240));
 
 		if (wantPrice) {
 			std::string price;

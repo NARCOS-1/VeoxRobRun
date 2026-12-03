@@ -1326,6 +1326,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                         std::lock_guard<std::mutex> lock(g_worldMutex);
                         if (sessionGeneration == gen) {
                             state->CarryKeyDoorHistory(*g_worldState);
+                            state->StabilizeDespawnTimers(*g_worldState);
                             g_worldState = std::move(state);
                             UpdateDynamicOccluders(g_worldState);
                         }

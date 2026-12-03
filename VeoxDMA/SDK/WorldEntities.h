@@ -52,6 +52,11 @@ enum class Kind {
     DefenseBlock
 };
 
+struct DespawnTimer {
+    std::int64_t gameDeadlineMs = 0;
+    std::uint64_t localDeadlineMs = 0; // GetTickCount64 deadline
+};
+
 struct Entity {
     int id = 0;
     Kind kind = Kind::Container;
@@ -71,6 +76,7 @@ struct Entity {
     float yaw = 0.f;
     bool hasYaw = false;
     bool isActiveSmoke = false;
+    DespawnTimer despawn;
 };
 
 enum class KeyDoorGroup { Gold, Purple };
@@ -114,6 +120,7 @@ struct State {
     std::uintptr_t worldPtr = 0;
 
     void CarryKeyDoorHistory(const State& previous);
+    void StabilizeDespawnTimers(const State& previous);
 
     KeyDoorStatus KeyDoorStatusAt(const KeyDoor& door, std::uint64_t nowMs) const
     {
@@ -320,6 +327,6 @@ bool Read(std::uintptr_t battleModel, std::uintptr_t battleEntities, State& out,
 const char* KindName(Kind kind);
 
 bool ReadPlots(std::uintptr_t battleEntities, const Vector3& localPosition, PlotState& out,
-    int webWorkbenchRange, std::int64_t battleNowMs);
+    int webWorkbenchRange, std::int64_t battleNowMs, std::uintptr_t battleUpdater, std::uintptr_t battleModel);
 
 } // namespace RobRunWorld

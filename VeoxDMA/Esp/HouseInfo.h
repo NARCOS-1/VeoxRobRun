@@ -168,14 +168,19 @@ inline std::string CounterSummary(const RobRunWorld::MoneyTableInfo& table)
 	return result;
 }
 
+inline std::uint64_t MoneyStatusValidUntil(const RobRunWorld::MoneyTableInfo& table)
+{
+	constexpr std::uint64_t freshnessMs = 3000;
+	return table.activityAvailable && table.timerObservedAtMs ? table.timerObservedAtMs + freshnessMs : 0;
+}
+
 inline std::string MoneyStatus(const RobRunWorld::MoneyTableInfo& table, std::uint64_t now)
 {
+	if (now >= MoneyStatusValidUntil(table)) return "ETA unavailable";
 	if (table.dirty == 0) return "No dirty cash";
-	if (table.dirty > 0 && table.activityAvailable && !table.active) return "Paused";
-	const auto timerClock = table.timerLastSeen && table.timerObservedAtMs ? table.timerObservedAtMs : now;
-	const auto duration = Duration(table.readyAtMs, timerClock);
-	if (!duration.empty()) return "ETA " + duration;
-	return table.readyAtMs ? "Finishing" : "ETA unavailable";
+	if (!table.active) return "Paused";
+	const auto duration = Duration(table.readyAtMs, now);
+	return duration.empty() ? "ETA unavailable" : "ETA " + duration;
 }
 
 inline std::string MoneyAmounts(const RobRunWorld::MoneyTableInfo& table)

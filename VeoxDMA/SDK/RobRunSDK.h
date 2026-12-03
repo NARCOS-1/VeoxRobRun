@@ -178,6 +178,7 @@ inline constexpr std::uintptr_t SettlementName = 0x28; // SettlementNameData (St
 }
 
 namespace RegionUserBattleRoomModel {
+inline constexpr std::uintptr_t BattleMode = 0x20; // IPrimitiveData<BattleModeDescription>
 inline constexpr std::uintptr_t Sector = 0x38; // IPrimitiveData<SectorDescription>
 inline constexpr std::uintptr_t Settlement = 0x40; // IPrimitiveData<SettlementDescription>
 }
@@ -185,6 +186,7 @@ inline constexpr std::uintptr_t Settlement = 0x40; // IPrimitiveData<SettlementD
 namespace BattleModel {
 inline constexpr std::uintptr_t BattleRoomModel          = 0x10;
 inline constexpr std::uintptr_t BattleCharacterModel     = 0x20;
+inline constexpr std::uintptr_t Time                     = 0x38; // TimeModel
 inline constexpr std::uintptr_t PlayerRotationInput      = 0x40;
 inline constexpr std::uintptr_t EntityModelDict          = 0x50;
 inline constexpr std::uintptr_t BattleEntitiesModel      = 0x90;
@@ -208,6 +210,24 @@ inline constexpr std::uintptr_t ClanBattleTeamsCacheModel  = 0x400;
 inline constexpr std::uintptr_t PartyMemberAccessModel     = 0x448;
 inline constexpr std::uintptr_t SoundMarkersModel          = 0x5D0;
 inline constexpr std::uintptr_t ContentCache               = 0x5D8;
+}
+
+namespace TimeModel {
+inline constexpr std::uintptr_t ServerTickPeriod = 0x10;
+inline constexpr std::uintptr_t ServerStartTs   = 0x50;
+inline constexpr std::uintptr_t ServerNow       = 0x58; // SetNow
+}
+
+namespace SetNow {
+inline constexpr std::uintptr_t Time = 0x10;
+}
+
+namespace BattleModeDescription {
+inline constexpr std::uintptr_t CargoRemoveDelay = 0x28;
+}
+
+namespace LootConfig {
+inline constexpr std::uintptr_t CharacterLootRemoveDelay = 0x18;
 }
 
 namespace PartyMemberAccessModel {
@@ -823,7 +843,9 @@ inline constexpr std::uintptr_t Containers                 = 0x490;
 inline constexpr std::uintptr_t AccessEntities             = 0x498;
 inline constexpr std::uintptr_t SecurityAlarms             = 0x5E0;
 inline constexpr std::uintptr_t Loots                      = 0x4A0;
+inline constexpr std::uintptr_t LootsInstance              = 0x038;
 inline constexpr std::uintptr_t VehicleLoots               = 0x4A8;
+inline constexpr std::uintptr_t VehicleLootsInstance       = 0x040;
 inline constexpr std::uintptr_t Doors                      = 0x4B0;
 inline constexpr std::uintptr_t Vehicles                   = 0x4C0;
 inline constexpr std::uintptr_t Cars                       = 0x4C8;
@@ -834,7 +856,7 @@ inline constexpr std::uintptr_t RandomLootObjects          = 0x4F8;
 inline constexpr std::uintptr_t LootNodes                  = 0x500;
 inline constexpr std::uintptr_t VehicleTrunks              = 0x510;
 inline constexpr std::uintptr_t Cargos                     = 0x518;
-inline constexpr std::uintptr_t CargosInstance             = 0x0C8; // plain Dictionary, fallback when the ReadOnly view will not open
+inline constexpr std::uintptr_t CargosInstance             = 0x0C8; // plain Dictionary<int, CargoModel>
 inline constexpr std::uintptr_t BuildingCargos             = 0x558; // ReadOnly.Dictionary<int, IBuildingCargoModel> - the one that actually yields cargo
 inline constexpr std::uintptr_t CollectionTables           = 0x528;
 inline constexpr std::uintptr_t SafeDoors                  = 0x5C8;
@@ -1127,6 +1149,7 @@ inline constexpr std::uintptr_t Description = 0x48;
 namespace GrenadeModel {
 inline constexpr std::uintptr_t Description = 0x18;
 inline constexpr std::uintptr_t Transform   = 0x30; // GrenadeTransformModel*
+inline constexpr std::uintptr_t RemoveTs    = 0x68; // IPrimitiveModel<long>
 }
 
 namespace GrenadeTransformModel {
@@ -1230,23 +1253,36 @@ inline constexpr std::uintptr_t Value               = 0x18; // int32
 }
 
 namespace VehicleLootModel {
+inline constexpr std::uintptr_t Id               = 0x10;
+inline constexpr std::uintptr_t SpawnTickIndex   = 0x18;
 inline constexpr std::uintptr_t Transform        = 0x20;
 inline constexpr std::uintptr_t InteractPosition = 0x28;
 inline constexpr std::uintptr_t HasCargo         = 0x38; // IPrimitiveModel<bool>
+inline constexpr std::int64_t RemoveDelayMs      = 300'000; // VehicleLootDescription.LootRemoveDelay
 }
 
 namespace CargoModel {
+inline constexpr std::uintptr_t Id               = 0x18;
+inline constexpr std::uintptr_t SpawnTickIndex   = 0x20;
 inline constexpr std::uintptr_t Description      = 0x28; // CargoDescription (EnumItem -> Identified)
 inline constexpr std::uintptr_t Transform        = 0x30; // TransformModel with scalar coordinate wrappers
+inline constexpr std::uintptr_t InteractPosition = 0x38;
 }
 
-namespace CargoEntityModel {
-inline constexpr std::uintptr_t ServerModel = 0x18; // CargoModel
-inline constexpr std::uintptr_t ClientModel = 0x20; // CargoClientModel
+// CargoEntityModel and VehicleLootEntityModel share these fields.
+namespace DropEntityModel {
+inline constexpr std::uintptr_t Id          = 0x10;
+inline constexpr std::uintptr_t ServerModel = 0x18;
+inline constexpr std::uintptr_t ClientModel = 0x20;
 }
 
-namespace CargoClientModel {
+namespace DropClientModel {
+inline constexpr std::uintptr_t DataState = 0x10;
 inline constexpr std::uintptr_t Position = 0x20; // SetMovementModel
+}
+
+namespace EntityDataStateModel {
+inline constexpr std::uintptr_t HasDataForDraw = 0x10;
 }
 
 namespace SetMovementModel {
@@ -1296,15 +1332,20 @@ inline constexpr std::uintptr_t Modifier = 0x20; // float
 }
 
 namespace PlotLootModel {
-inline constexpr std::uintptr_t Position = 0x18;
+inline constexpr std::uintptr_t Position = 0x18; // SetPositionModel
+inline constexpr std::uintptr_t RemoveTs = 0x20;
 }
 
 namespace FurnitureLootModel {
-inline constexpr std::uintptr_t Position = 0x18;
+inline constexpr std::uintptr_t Position       = 0x18; // SetPositionModel
+inline constexpr std::uintptr_t SpawnTickIndex = 0x28;
+inline constexpr std::int64_t LifetimeMs       = 120'000; // FurnitureLootDescription.Lifetime
 }
 
 namespace BuildingLootModel {
-inline constexpr std::uintptr_t Position = 0x18;
+inline constexpr std::uintptr_t Position = 0x18; // IPositionModel
+inline constexpr std::uintptr_t RemoveTs = 0x30;
+inline constexpr std::int64_t InactiveRemoveTs = 1'767'225'600'000; // ReplicationUtil.MinTs
 }
 
 // ------------------------------------------------------------------

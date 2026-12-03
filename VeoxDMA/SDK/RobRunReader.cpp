@@ -1315,10 +1315,10 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                 const std::uintptr_t be = cachedBattleEntities;
                 const std::uintptr_t lc = cachedLocalCharacter;
                 if (bm > 0x10000) {
+                    const auto battleUpdater = g_battleUpdater.load(std::memory_order_relaxed);
                     auto state = std::make_shared<RobRunWorld::State>();
                     const auto keyDoors = GetKeyDoorVisibility();
-                    const bool worldOk = RobRunWorld::Read(bm, be, *state, keyDoors.gold || keyDoors.purple,
-                        g_battleUpdater.load(std::memory_order_relaxed));
+                    const bool worldOk = RobRunWorld::Read(bm, be, *state, keyDoors.gold || keyDoors.purple, battleUpdater);
                     if ((wwCount % 100) == 1)
                         DLOG("WorldWorker #%d: Read=%d entities=%zu gen=%llu",
                              wwCount, worldOk, state->entities.size(), (unsigned long long)gen);
@@ -1326,6 +1326,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                         std::lock_guard<std::mutex> lock(g_worldMutex);
                         if (sessionGeneration == gen) {
                             state->CarryKeyDoorHistory(*g_worldState);
+                            state->StabilizeDespawnTimers(*g_worldState);
                             g_worldState = std::move(state);
                             UpdateDynamicOccluders(g_worldState);
                         }
@@ -1339,7 +1340,8 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
                         const auto& world = ConfigInstance.World;
                         const auto now = ((world.Enabled && world.HouseEsp) || webRange > 0)
                             ? ReadBattleNowMs(be, false) : 0;
-                        const bool plotsOk = RobRunWorld::ReadPlots(be, localPosition, *plots, webRange, now);
+                        const bool plotsOk = RobRunWorld::ReadPlots(be, localPosition, *plots, webRange, now,
+                            battleUpdater, bm);
                         std::shared_ptr<const RobRunWorld::PlotState> previousRadar;
                         {
                             std::lock_guard<std::mutex> lock(g_worldMutex);

@@ -26,7 +26,6 @@ public:
 	bool ShowKnockedOutTag = true;
 	bool ShowSurrenderedTag = true;
 	bool ShowHandcuffedTag = true;
-	bool ShowBagValueTag = true;
 	bool ShowInVehicleTag = true;
 	bool ShowCrouchingTag = true;
 	bool ShowSprintingTag = true;

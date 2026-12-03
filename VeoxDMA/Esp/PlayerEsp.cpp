@@ -1181,13 +1181,6 @@ void DrawPlayers()
 			if (!roleLabel.empty())
 				stateSegs.push_back({ "[" + roleLabel + "]", roleTextCol });
 		}
-		if (pcfg.ShowBagValueTag && ent.bagValue > 0) {
-			const char* bagTag = role == RobRunReader::PlayerRole::Cop
-				? "CBAG" : "RBAG";
-			stateSegs.push_back({ "[" + std::string(bagTag) + ":$"
-				+ std::to_string(ent.bagValue) + "]",
-				IM_COL32(120, 255, 140, 255) });
-		}
 		if (ent.inVehicle) {
 			if (pcfg.ShowInVehicleTag) stateSegs.push_back({ "[V]", stateCol });
 		} else if (ent.isCrouching) {

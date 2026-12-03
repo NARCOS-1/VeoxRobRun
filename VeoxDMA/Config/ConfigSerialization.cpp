@@ -176,7 +176,6 @@ json SerializePlayer(const PlayerConfig& c)
 	s[LIT("ShowKnockedOutTag")] = c.ShowKnockedOutTag;
 	s[LIT("ShowSurrenderedTag")] = c.ShowSurrenderedTag;
 	s[LIT("ShowHandcuffedTag")] = c.ShowHandcuffedTag;
-	s[LIT("ShowBagValueTag")] = c.ShowBagValueTag;
 	s[LIT("ShowInVehicleTag")] = c.ShowInVehicleTag;
 	s[LIT("ShowCrouchingTag")] = c.ShowCrouchingTag;
 	s[LIT("ShowSprintingTag")] = c.ShowSprintingTag;
@@ -306,7 +305,6 @@ void DeserializePlayer(PlayerConfig& c, const json& j)
 	c.ShowKnockedOutTag = settings.value(LIT("ShowKnockedOutTag"), true);
 	c.ShowSurrenderedTag = settings.value(LIT("ShowSurrenderedTag"), true);
 	c.ShowHandcuffedTag = settings.value(LIT("ShowHandcuffedTag"), true);
-	c.ShowBagValueTag = settings.value(LIT("ShowBagValueTag"), true);
 	c.ShowInVehicleTag = settings.value(LIT("ShowInVehicleTag"), true);
 	c.ShowCrouchingTag = settings.value(LIT("ShowCrouchingTag"), true);
 	c.ShowSprintingTag = settings.value(LIT("ShowSprintingTag"), true);

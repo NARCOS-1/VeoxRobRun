@@ -398,10 +398,6 @@ struct DetailCacheEntry {
     bool hasArmor = false;
     float armor = 0.f;
     float stamina = -1.f;
-    std::int32_t bagValue = 0;
-    std::int32_t bagCash = 0;
-    std::int32_t bagItems = 0;
-    std::int32_t equipValue = 0;
     bool isKnockedDown = false;
     bool isKnockedOut = false;
     AimKnockEvidence aimKnock = AimKnockEvidence::None;
@@ -5243,7 +5239,7 @@ static void UpdateInternal()
             auto& p = pre[idx];
             std::uintptr_t characterModel = 0;
 
-            // Priority 1: ServerModel (+0x28) is the true BattleCharacterModel with RobberInventoryCost, PrivateModel, Data
+            // Priority 1: ServerModel (+0x28) is the true BattleCharacterModel with PrivateModel and Data
             if (p.serverModel > 0x10000 && IsClass(p.serverModel, "BattleCharacterModel"))
                 characterModel = p.serverModel;
             // Priority 2: SimulatedModel (+0x30)
@@ -5607,7 +5603,6 @@ static void UpdateInternal()
             std::uintptr_t inVehicle{};
             std::uintptr_t isBgReloadWrapper{};
             std::uintptr_t playerRole{};
-            std::uintptr_t costModel{};
             std::uintptr_t knockout{};
             std::uintptr_t knockdown{};
             std::uintptr_t kdLeaveModel{};
@@ -5642,7 +5637,6 @@ static void UpdateInternal()
             std::uintptr_t reloadDesc{};
             std::uintptr_t koPhaseDesc{};
             std::uintptr_t weaponData{};
-            struct { std::int32_t charInv, vehInv, charEquip, charInvCash, charInvItems; } costs{};
             // phase 4: wrapper values
             float healthVal{};
             std::uint8_t deadVal{};
@@ -5707,7 +5701,6 @@ static void UpdateInternal()
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::InVehicle, &s.inVehicle, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::IsBackgroundReload, &s.isBgReloadWrapper, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::PlayerRole, &s.playerRole, 8);
-                    TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::RobberInventoryCost, &s.costModel, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::Knockout, &s.knockout, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::Knockdown, &s.knockdown, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::KnockdownLeaveState, &s.kdLeaveModel, 8);
@@ -5775,8 +5768,6 @@ static void UpdateInternal()
                         TargetProcess.AddScatterReadRequest(sc, s.koPhase + rr::ReferenceData::Value, &s.koPhaseDesc, 8);
                     if (s.weaponCurrent > 0x10000)
                         TargetProcess.AddScatterReadRequest(sc, s.weaponCurrent + rr::EquipItemModel::Data, &s.weaponData, 8);
-                    if (s.costModel > 0x10000)
-                        TargetProcess.AddScatterReadRequest(sc, s.costModel + rr::RobberInventoryCostModel::CharacterInventory, &s.costs, sizeof(s.costs));
                 }
                 if (!TargetProcess.ExecuteScatterReadCached(sc))
                     DLOG("ScatterFail: detail phase 3 (seCount=%d)", seCount);
@@ -5968,14 +5959,6 @@ static void UpdateInternal()
                     det.weaponNameUtf8.clear();
                     det.weaponIndex = -1;
                 }
-
-                // Cost block (already scatter-read)
-                if (s.costModel > 0x10000) {
-                    det.bagValue = s.costs.charInv;
-                    det.bagCash = s.costs.charInvCash;
-                    det.bagItems = s.costs.charInvItems;
-                    det.equipValue = s.costs.charEquip;
-                }
             }
         }
 
@@ -6086,10 +6069,6 @@ static void UpdateInternal()
             entity.hasArmor = detail.hasArmor;
             entity.armor = detail.armor;
             entity.stamina = detail.stamina;
-            entity.bagValue = detail.bagValue;
-            entity.bagCash = detail.bagCash;
-            entity.bagItems = detail.bagItems;
-            entity.equipValue = detail.equipValue;
             entity.isKnockedDown = detail.isKnockedDown;
             entity.isKnockedOut = detail.isKnockedOut;
             entity.isSurrendered = detail.isSurrendered;

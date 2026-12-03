@@ -367,7 +367,6 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Knocked Out Tag", 1, 2 },
 	{ "Surrendered Tag", 1, 2 },
 	{ "Handcuffed Tag", 1, 2 },
-	{ "Bag Value Tag", 1, 2 },
 	{ "In Vehicle Tag", 1, 2 },
 	{ "Crouching Tag", 1, 2 },
 	{ "Sprinting Tag", 1, 2 },
@@ -2598,7 +2597,6 @@ void DrawVisualsStates()
 		ToggleRow("Knocked Out Tag", &ConfigInstance.Player.ShowKnockedOutTag);
 		ToggleRow("Surrendered Tag", &ConfigInstance.Player.ShowSurrenderedTag);
 		ToggleRow("Handcuffed Tag", &ConfigInstance.Player.ShowHandcuffedTag);
-		ToggleRow("Bag Value Tag", &ConfigInstance.Player.ShowBagValueTag);
 		ToggleRow("In Vehicle Tag", &ConfigInstance.Player.ShowInVehicleTag);
 		ToggleRow("Crouching Tag", &ConfigInstance.Player.ShowCrouchingTag);
 		ToggleRow("Sprinting Tag", &ConfigInstance.Player.ShowSprintingTag);

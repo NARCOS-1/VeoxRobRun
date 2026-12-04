@@ -26,7 +26,6 @@ public:
 	bool ShowKnockedOutTag = true;
 	bool ShowSurrenderedTag = true;
 	bool ShowHandcuffedTag = true;
-	bool ShowBagValueTag = true;
 	bool ShowInVehicleTag = true;
 	bool ShowCrouchingTag = true;
 	bool ShowSprintingTag = true;
@@ -62,6 +61,8 @@ public:
 	// Compact overlay with coin/crypto balances and bag value, fed by the
 	// inventory worker.
 	bool ExpMoneyHud = true;
+	bool ShowLootyBayElapsed = true;
+	bool ShowLootyBayRemaining = true;
 	bool ShowFiring = true;
 	bool ShowReloading = true;
 	bool ShowArmor = true;
@@ -183,7 +184,6 @@ public:
 		return static_cast<int>(ManualTeammates.size() + ManualTeammateEntities.size() + ManualTeammateNames.size());
 	}
 
-	bool HiddenPlayerEsp = true;
 	float HiddenAlpha = 0.35f;
 	float VisMaxDistance = 150.0f;
 	int VisRayCount = 8;

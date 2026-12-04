@@ -176,7 +176,6 @@ json SerializePlayer(const PlayerConfig& c)
 	s[LIT("ShowKnockedOutTag")] = c.ShowKnockedOutTag;
 	s[LIT("ShowSurrenderedTag")] = c.ShowSurrenderedTag;
 	s[LIT("ShowHandcuffedTag")] = c.ShowHandcuffedTag;
-	s[LIT("ShowBagValueTag")] = c.ShowBagValueTag;
 	s[LIT("ShowInVehicleTag")] = c.ShowInVehicleTag;
 	s[LIT("ShowCrouchingTag")] = c.ShowCrouchingTag;
 	s[LIT("ShowSprintingTag")] = c.ShowSprintingTag;
@@ -202,6 +201,8 @@ json SerializePlayer(const PlayerConfig& c)
 	s[LIT("ShowRole")] = c.ShowRole;
 	s[LIT("ExpRoleColors")] = c.ExpRoleColors;
 	s[LIT("ExpMoneyHud")] = c.ExpMoneyHud;
+	s[LIT("ShowLootyBayElapsed")] = c.ShowLootyBayElapsed;
+	s[LIT("ShowLootyBayRemaining")] = c.ShowLootyBayRemaining;
 	s[LIT("ShowFiring")] = c.ShowFiring;
 	s[LIT("ShowReloading")] = c.ShowReloading;
 	s[LIT("ShowArmor")] = c.ShowArmor;
@@ -273,7 +274,6 @@ json SerializePlayer(const PlayerConfig& c)
 		for (const auto& nm : c.ManualTeammateNames) nameArr.push_back(nm);
 		s[LIT("ManualTeammateNames")] = nameArr;
 	}
-	s[LIT("HiddenPlayerEsp")] = c.HiddenPlayerEsp;
 	s[LIT("HeadDot")] = c.HeadDot;
 	s[LIT("HeadDotRadius")] = c.HeadDotRadius;
 	WriteColour(s, LIT("HeadDotColour"), c.HeadDotColour);
@@ -304,7 +304,6 @@ void DeserializePlayer(PlayerConfig& c, const json& j)
 	c.ShowKnockedOutTag = settings.value(LIT("ShowKnockedOutTag"), true);
 	c.ShowSurrenderedTag = settings.value(LIT("ShowSurrenderedTag"), true);
 	c.ShowHandcuffedTag = settings.value(LIT("ShowHandcuffedTag"), true);
-	c.ShowBagValueTag = settings.value(LIT("ShowBagValueTag"), true);
 	c.ShowInVehicleTag = settings.value(LIT("ShowInVehicleTag"), true);
 	c.ShowCrouchingTag = settings.value(LIT("ShowCrouchingTag"), true);
 	c.ShowSprintingTag = settings.value(LIT("ShowSprintingTag"), true);
@@ -336,6 +335,8 @@ void DeserializePlayer(PlayerConfig& c, const json& j)
 	c.ShowRole = s.value(LIT("ShowRole"), c.ShowRole);
 	c.ExpRoleColors = s.value(LIT("ExpRoleColors"), c.ExpRoleColors);
 	c.ExpMoneyHud = s.value(LIT("ExpMoneyHud"), c.ExpMoneyHud);
+	c.ShowLootyBayElapsed = s.value(LIT("ShowLootyBayElapsed"), true);
+	c.ShowLootyBayRemaining = s.value(LIT("ShowLootyBayRemaining"), true);
 	c.ShowFiring = s.value(LIT("ShowFiring"), c.ShowFiring);
 	c.ShowReloading = s.value(LIT("ShowReloading"), c.ShowReloading);
 	c.ShowArmor = s.value(LIT("ShowArmor"), c.ShowArmor);
@@ -414,7 +415,6 @@ void DeserializePlayer(PlayerConfig& c, const json& j)
 		std::lock_guard<std::mutex> lock(PlayerConfig::TeamMutex());
 		c.ManualTeammateNames = std::move(parsedNames);
 	}
-	c.HiddenPlayerEsp = s.value(LIT("HiddenPlayerEsp"), c.HiddenPlayerEsp);
 	c.HeadDot = s.value(LIT("HeadDot"), c.HeadDot);
 	c.HeadDotRadius = s.value(LIT("HeadDotRadius"), c.HeadDotRadius);
 	ReadColourStrict(j, name, LIT("HeadDotColour"), c.HeadDotColour);
@@ -451,6 +451,7 @@ json SerializeOverlay(const OverlayConfig& c)
 	s[LIT("BattleModeKeepMinimap")] = c.BattleModeKeepMinimap;
 	s[LIT("BattleModeKeepFullMap")] = c.BattleModeKeepFullMap;
 	s[LIT("BattleModeKeepMoneyHud")] = c.BattleModeKeepMoneyHud;
+	s[LIT("BattleModeKeepLootyBayTimer")] = c.BattleModeKeepLootyBayTimer;
 	s[LIT("BattleModeKeepVehicles")] = c.BattleModeKeepVehicles;
 	s[LIT("BattleModeKeepDroppedBags")] = c.BattleModeKeepDroppedBags;
 	s[LIT("BattleModeKeepGoldKeyDoors")] = c.BattleModeKeepGoldKeyDoors;
@@ -473,6 +474,7 @@ json SerializeOverlay(const OverlayConfig& c)
 	s[LIT("StatusPanelWindow")] = SerializeWindowPlacement(c.StatusPanelWindow);
 	s[LIT("FullMapRoleCounterWindow")] = SerializeWindowPlacement(c.FullMapRoleCounterWindow);
 	s[LIT("MinimapRoleCounterWindow")] = SerializeWindowPlacement(c.MinimapRoleCounterWindow);
+	s[LIT("LootyBayTimerWindow")] = SerializeWindowPlacement(c.LootyBayTimerWindow);
 	WriteColour(s, LIT("BackgroundColour"), c.BackgroundColour);
 	WriteColour(s, LIT("AccentColour"), c.AccentColour);
 	return j;
@@ -491,6 +493,10 @@ void DeserializeOverlay(OverlayConfig& c, const json& j)
 	c.BattleModeKeepMinimap = s.value(LIT("BattleModeKeepMinimap"), false);
 	c.BattleModeKeepFullMap = s.value(LIT("BattleModeKeepFullMap"), false);
 	c.BattleModeKeepMoneyHud = s.value(LIT("BattleModeKeepMoneyHud"), false);
+	c.BattleModeKeepLootyBayTimer = s.value(LIT("BattleModeKeepLootyBayTimer"), false);
+	c.LootyBayTimerWindow = {};
+	if (s.contains(LIT("LootyBayTimerWindow")))
+		DeserializeWindowPlacement(c.LootyBayTimerWindow, s[LIT("LootyBayTimerWindow")]);
 	c.BattleModeKeepVehicles = s.value(LIT("BattleModeKeepVehicles"), false);
 	c.BattleModeKeepDroppedBags = s.value(LIT("BattleModeKeepDroppedBags"), false);
 	c.BattleModeKeepGoldKeyDoors = s.value(LIT("BattleModeKeepGoldKeyDoors"), false);

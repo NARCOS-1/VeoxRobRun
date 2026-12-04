@@ -232,6 +232,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClInclude Include="SDK\CameraFinder.h" />
     <ClInclude Include="SDK\SkeletonExtractor.h" />
     <ClInclude Include="SDK\RobRunReader.h" />
+    <ClInclude Include="SDK\LootyBayTimer.h" />
     <ClInclude Include="SDK\Il2Cpp.h" />
     <ClInclude Include="SDK\RobRunMemory.h" />
     <ClInclude Include="SDK\KillHistory.h" />

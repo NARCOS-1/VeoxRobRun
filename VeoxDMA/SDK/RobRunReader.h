@@ -9,6 +9,7 @@
 #include "RobRunCamera.h"
 #include "Inventory.h"
 #include "WorldEntities.h"
+#include "LootyBayTimer.h"
 #include "SkeletonExtractor.h"
 #include "CollisionBVH.h"
 
@@ -60,10 +61,6 @@ struct EntityData {
     bool hasArmor = false;
     float armor = 0.f;
     float stamina = -1.f;
-    std::int32_t bagValue = 0;
-    std::int32_t bagCash = 0;
-    std::int32_t bagItems = 0;
-    std::int32_t equipValue = 0;
     bool isAimingAtLocal = false;
     bool isKnockedDown = false;
     bool isKnockedOut = false;
@@ -156,6 +153,7 @@ struct Snapshot {
     std::shared_ptr<const RobRunInventory::State> inventory;
     RobRunCamera::CameraState camera;
     InGameMapState inGameMap;
+    std::optional<LootyBay::Visit> lootyBayVisit;
     std::int32_t localEntityId = -1;
     bool localIsPolice = false;
     Vector3 localPosition{};

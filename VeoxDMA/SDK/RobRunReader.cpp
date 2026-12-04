@@ -109,6 +109,7 @@ static std::uint64_t fullResolveStamp = 0;
 static std::string cachedLocationId;
 static std::mutex locationMutex;
 static std::uint64_t locationStamp = 0;
+static LootyBay::Tracker g_lootyBayTimer;
 // No value before the first map is resolved. Zero means the live root confirmed an exit.
 static std::optional<std::uintptr_t> houseMapBattle;
 
@@ -216,6 +217,7 @@ static bool CheckGameProcessAlive(bool force = false)
             std::printf("[Reader] ROB RUN.exe restarted/closed (pid %d -> %lu) — auto re-attaching...\n",
                 attachedPid, static_cast<unsigned long>(livePid));
             SetHouseMapBattle(0);
+            g_lootyBayTimer = {};
             RequestReattach();
         }
         return false;
@@ -396,10 +398,6 @@ struct DetailCacheEntry {
     bool hasArmor = false;
     float armor = 0.f;
     float stamina = -1.f;
-    std::int32_t bagValue = 0;
-    std::int32_t bagCash = 0;
-    std::int32_t bagItems = 0;
-    std::int32_t equipValue = 0;
     bool isKnockedDown = false;
     bool isKnockedOut = false;
     AimKnockEvidence aimKnock = AimKnockEvidence::None;
@@ -1207,6 +1205,8 @@ static void PublishSnapshot()
     snapshot->lookDirDirect = cachedLookDirDirect;
     snapshot->playerRotationInput = cachedPlayerRotationInput;
     snapshot->battleEntities = cachedBattleEntities;
+    if (const auto* visit = g_lootyBayTimer.Current(snapshot->battleModel, snapshot->battleEntities))
+        snapshot->lootyBayVisit = *visit;
     snapshot->battleEntitiesUpdater = cachedUpdater;
     snapshot->failureCount = failureCount;
     snapshot->poseFailures = poseFailureCount;
@@ -1380,6 +1380,7 @@ void Init(std::uintptr_t gameAssemblyBase, std::uintptr_t unityPlayerBase)
     fallbackViewProjectionValid = false;
     { std::lock_guard<std::mutex> lk(locationMutex); cachedLocationId.clear(); }
     locationStamp = 0;
+    g_lootyBayTimer = {};
     houseMapBattle.reset();
 
     g_renderCameraModel.store(0, std::memory_order_relaxed);
@@ -3132,6 +3133,7 @@ static void RevalidateSession()
                     const auto verified = liveBattleModel > 0x10000 && IsClass(liveBattleModel, "BattleModel")
                         ? liveBattleModel : 0;
                     if (liveBattleModel <= 0x10000 || verified) SetHouseMapBattle(verified);
+                    if (liveBattleModel <= 0x10000) g_lootyBayTimer.Leave();
                     if (readerChanged) {
                         DLOG("ReaderRoot: BattleModel changed 0x%llx -> 0x%llx, refreshing DMA caches",
                              (unsigned long long)cachedBattleModel, (unsigned long long)liveBattleModel);
@@ -4615,6 +4617,33 @@ static HouseExport::Area ReadHouseExportArea(std::uintptr_t game, std::uintptr_t
     return area;
 }
 
+static void ReadLootyBayDeadline(std::uintptr_t battle)
+{
+    Il2Cpp::Field playerField{};
+    Il2Cpp::Field deadlineField{};
+    if (!Il2Cpp::FindField(Il2Cpp::ClassOf(battle), "<PlayerBattleModel>k__BackingField", playerField, false) ||
+        playerField.offset < 0x10) return;
+    const auto player = ReadPtrFresh(battle + playerField.offset);
+    const auto playerClass = Il2Cpp::ClassOf(player);
+    if (Il2Cpp::ClassNameOfClass(playerClass) != "PlayerBattleModel" ||
+        !Il2Cpp::FindField(playerClass, "<PersonalDisconnectTs>k__BackingField", deadlineField, false) ||
+        deadlineField.offset < 0x10) return;
+
+    std::int64_t deadline = 0;
+    if (!Il2Cpp::ReadPrimitiveInt64(ReadPtrFresh(player + deadlineField.offset), deadline) || !deadline)
+        return;
+    const auto clock = ReadPtrFresh(battle + rr::BattleModel::Time);
+    if (!Il2Cpp::IsClass(clock, "TimeModel")) return;
+    const auto serverNow = ReadPtrFresh(clock + rr::TimeModel::ServerNow);
+    if (!Il2Cpp::IsClass(serverNow, "SetNow")) return;
+    std::int64_t serverNowMs = 0;
+    const auto before = GetTickCount64();
+    if (!RobRunMemory::ReadBytesFresh(serverNow + rr::SetNow::Time, &serverNowMs, sizeof(serverNowMs)))
+        return;
+    const auto after = GetTickCount64();
+    g_lootyBayTimer.SyncDeadline(deadline, serverNowMs, before + (after - before) / 2);
+}
+
 static void UpdateInternal()
 {
     const std::uint64_t tPassStart = SteadyMicros();
@@ -4732,6 +4761,7 @@ static void UpdateInternal()
                 DLOG("ReaderRoot: BattleModel cleared on scene exit (gameModel=0x%llx)",
                      (unsigned long long)gameModel);
                 SetHouseMapBattle(0);
+                g_lootyBayTimer.Leave();
                 cachedBattleModel = 0;
                 cachedBattleEntities = 0;
                 cachedUpdater = 0;
@@ -4749,6 +4779,8 @@ static void UpdateInternal()
             pendingBattle = 0;
             pendingBattleHits = 0;
             emptyBattleHits = 0;
+            if (readMapRoot && gameModel > 0x10000 && freshBattle <= 0x10000 && !cachedBattleModel)
+                g_lootyBayTimer.Leave();
             if (readMapRoot && freshBattle > 0x10000 && houseMapBattle != freshBattle &&
                 IsClass(freshBattle, "BattleModel")) SetHouseMapBattle(freshBattle);
         }
@@ -4864,8 +4896,12 @@ static void UpdateInternal()
                     id = RobRunMemory::WideToUtf8(wide);
             }
             const std::string_view map = id ? std::string_view(*id) : std::string_view{};
-            HouseExport::SetScanSource(battle, cachedBattleEntities, map,
-                ReadHouseExportArea(cachedGame, battle, cachedBattleEntities, map));
+            const auto battleEntities = cachedBattleEntities.load(std::memory_order_relaxed);
+            auto area = ReadHouseExportArea(cachedGame, battle, battleEntities, map);
+            g_lootyBayTimer.Observe(LootyBay::ClassifyLocation(area.id, map), battle, battleEntities, locNow);
+            HouseExport::SetScanSource(battle, battleEntities, map, std::move(area));
+            if (g_lootyBayTimer.Current(battle, battleEntities))
+                ReadLootyBayDeadline(battle);
             if (id) {
                 bool mapChanged = false;
                 {
@@ -5203,7 +5239,7 @@ static void UpdateInternal()
             auto& p = pre[idx];
             std::uintptr_t characterModel = 0;
 
-            // Priority 1: ServerModel (+0x28) is the true BattleCharacterModel with RobberInventoryCost, PrivateModel, Data
+            // Priority 1: ServerModel (+0x28) is the true BattleCharacterModel with PrivateModel and Data
             if (p.serverModel > 0x10000 && IsClass(p.serverModel, "BattleCharacterModel"))
                 characterModel = p.serverModel;
             // Priority 2: SimulatedModel (+0x30)
@@ -5567,7 +5603,6 @@ static void UpdateInternal()
             std::uintptr_t inVehicle{};
             std::uintptr_t isBgReloadWrapper{};
             std::uintptr_t playerRole{};
-            std::uintptr_t costModel{};
             std::uintptr_t knockout{};
             std::uintptr_t knockdown{};
             std::uintptr_t kdLeaveModel{};
@@ -5602,7 +5637,6 @@ static void UpdateInternal()
             std::uintptr_t reloadDesc{};
             std::uintptr_t koPhaseDesc{};
             std::uintptr_t weaponData{};
-            struct { std::int32_t charInv, vehInv, charEquip, charInvCash, charInvItems; } costs{};
             // phase 4: wrapper values
             float healthVal{};
             std::uint8_t deadVal{};
@@ -5667,7 +5701,6 @@ static void UpdateInternal()
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::InVehicle, &s.inVehicle, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::IsBackgroundReload, &s.isBgReloadWrapper, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::PlayerRole, &s.playerRole, 8);
-                    TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::RobberInventoryCost, &s.costModel, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::Knockout, &s.knockout, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::Knockdown, &s.knockdown, 8);
                     TargetProcess.AddScatterReadRequest(sc, cm + rr::BattleCharacterModel::KnockdownLeaveState, &s.kdLeaveModel, 8);
@@ -5735,8 +5768,6 @@ static void UpdateInternal()
                         TargetProcess.AddScatterReadRequest(sc, s.koPhase + rr::ReferenceData::Value, &s.koPhaseDesc, 8);
                     if (s.weaponCurrent > 0x10000)
                         TargetProcess.AddScatterReadRequest(sc, s.weaponCurrent + rr::EquipItemModel::Data, &s.weaponData, 8);
-                    if (s.costModel > 0x10000)
-                        TargetProcess.AddScatterReadRequest(sc, s.costModel + rr::RobberInventoryCostModel::CharacterInventory, &s.costs, sizeof(s.costs));
                 }
                 if (!TargetProcess.ExecuteScatterReadCached(sc))
                     DLOG("ScatterFail: detail phase 3 (seCount=%d)", seCount);
@@ -5928,14 +5959,6 @@ static void UpdateInternal()
                     det.weaponNameUtf8.clear();
                     det.weaponIndex = -1;
                 }
-
-                // Cost block (already scatter-read)
-                if (s.costModel > 0x10000) {
-                    det.bagValue = s.costs.charInv;
-                    det.bagCash = s.costs.charInvCash;
-                    det.bagItems = s.costs.charInvItems;
-                    det.equipValue = s.costs.charEquip;
-                }
             }
         }
 
@@ -6046,10 +6069,6 @@ static void UpdateInternal()
             entity.hasArmor = detail.hasArmor;
             entity.armor = detail.armor;
             entity.stamina = detail.stamina;
-            entity.bagValue = detail.bagValue;
-            entity.bagCash = detail.bagCash;
-            entity.bagItems = detail.bagItems;
-            entity.equipValue = detail.equipValue;
             entity.isKnockedDown = detail.isKnockedDown;
             entity.isKnockedOut = detail.isKnockedOut;
             entity.isSurrendered = detail.isSurrendered;

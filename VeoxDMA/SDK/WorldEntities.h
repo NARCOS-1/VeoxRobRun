@@ -3,7 +3,6 @@
 #include <optional>
 #include <string>
 #include <vector>
-#include <unordered_set>
 #include "../Misc/Vector.h"
 
 namespace RobRunMemory { struct DictEntry; }
@@ -116,7 +115,6 @@ struct State {
     int firstAid = 0;
     int drugWorkbenches = 0;
     int defenseBlocks = 0;
-    std::unordered_set<int> hiddenEntityIds;
     std::uintptr_t worldPtr = 0;
 
     void CarryKeyDoorHistory(const State& previous);

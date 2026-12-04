@@ -9,6 +9,7 @@
 #include "CharacterMesh.h"
 #include "DebugLog.h"
 #include "Misc/Perf.h"
+#include "Overlay.h"
 #include "../ImGUI/imgui.h"
 #include <cfloat>
 #include <chrono>
@@ -1165,9 +1166,6 @@ void DrawPlayers()
 		if (pcfg.ShowKnockedOutTag && ent.isKnockedOut) stateSegs.push_back({ "[KO]", stateCol });
 		if (pcfg.ShowSurrenderedTag && ent.isSurrendered) stateSegs.push_back({ "[SUR]", stateCol });
 		if (pcfg.ShowHandcuffedTag && ent.isHandcuffed) stateSegs.push_back({ "[HC]", stateCol });
-		if (pcfg.HiddenPlayerEsp && snapshot->world &&
-			snapshot->world->hiddenEntityIds.count(ent.entityId))
-			stateSegs.push_back({ "[HIDING]", IM_COL32(255, 165, 0, 255) });
 		if (pcfg.ShowRole)
 		{
 			ImU32 roleTextCol = roleCol;
@@ -1179,13 +1177,6 @@ void DrawPlayers()
 			}
 			if (!roleLabel.empty())
 				stateSegs.push_back({ "[" + roleLabel + "]", roleTextCol });
-		}
-		if (pcfg.ShowBagValueTag && ent.bagValue > 0) {
-			const char* bagTag = role == RobRunReader::PlayerRole::Cop
-				? "CBAG" : "RBAG";
-			stateSegs.push_back({ "[" + std::string(bagTag) + ":$"
-				+ std::to_string(ent.bagValue) + "]",
-				IM_COL32(120, 255, 140, 255) });
 		}
 		if (ent.inVehicle) {
 			if (pcfg.ShowInVehicleTag) stateSegs.push_back({ "[V]", stateCol });
@@ -1293,6 +1284,38 @@ void DrawPlayers()
 	}
 }
 
+static bool BeginCompactHud(const char* id, ImGuiWindowFlags extraFlags = ImGuiWindowFlags_None)
+{
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(26, 28, 34, 235));
+	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 200, 75, 210));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f, 8.f));
+	return ImGui::Begin(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+		ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
+		ImGuiWindowFlags_NoNav | extraFlags);
+}
+
+static void EndCompactHud()
+{
+	ImGui::End();
+	ImGui::PopStyleVar(3);
+	ImGui::PopStyleColor(2);
+}
+
+static void DrawCompactHudLine(ImU32 color, const char* format, ...)
+{
+	char text[192];
+	va_list args;
+	va_start(args, format);
+	std::vsnprintf(text, sizeof(text), format, args);
+	va_end(args);
+	ImFont* font = ImGui::GetFont();
+	const float size = ImGui::GetFontSize();
+	Esp::DrawOutlinedText(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), color, font, size, text);
+	ImGui::Dummy(font->CalcTextSizeA(size, FLT_MAX, 0.f, text));
+}
+
 void DrawMoneyHud(const RobRunReader::Snapshot* snapshot)
 {
 	const auto& overlay = ConfigInstance.Overlay;
@@ -1302,59 +1325,69 @@ void DrawMoneyHud(const RobRunReader::Snapshot* snapshot)
 		return;
 
 	ImGui::SetNextWindowPos(ImVec2(20.f, 106.f), ImGuiCond_FirstUseEver);
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(26, 28, 34, 235));
-	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 200, 75, 210));
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.f);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f, 8.f));
-
-	if (ImGui::Begin("##MoneyCountHud", nullptr,
-		ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
-		ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
-		ImGuiWindowFlags_NoNav)) {
-		ImDrawList* hudDl = ImGui::GetWindowDrawList();
-		ImFont* hudFont = ImGui::GetFont();
-		const float hudFontSize = ImGui::GetFontSize();
-		auto drawHudLine = [&](ImU32 col, const char* fmt, ...) {
-			char buf[192];
-			va_list args;
-			va_start(args, fmt);
-			std::vsnprintf(buf, sizeof(buf), fmt, args);
-			va_end(args);
-			const ImVec2 pos = ImGui::GetCursorScreenPos();
-			const ImVec2 sz = hudFont->CalcTextSizeA(hudFontSize, FLT_MAX, 0.f, buf);
-			Esp::DrawOutlinedText(hudDl, pos, col, hudFont, hudFontSize, buf);
-			ImGui::Dummy(sz);
-		};
-
+	if (BeginCompactHud("##MoneyCountHud")) {
 		const auto* inventory = snapshot->inventory.get();
 		if (inventory && inventory->coinsValid)
-			drawHudLine(IM_COL32(255, 214, 76, 255), "COINS : $%s",
+			DrawCompactHudLine(IM_COL32(255, 214, 76, 255), "COINS : $%s",
 				FormatCash(inventory->coins).c_str());
 		else
-			drawHudLine(IM_COL32(191, 209, 235, 255), "COINS : Unavailable");
+			DrawCompactHudLine(IM_COL32(191, 209, 235, 255), "COINS : Unavailable");
 		if (inventory && inventory->cryptoCoins > 0)
-			drawHudLine(IM_COL32(115, 224, 255, 255), "CRYPTO : %s",
+			DrawCompactHudLine(IM_COL32(115, 224, 255, 255), "CRYPTO : %s",
 				FormatCash(inventory->cryptoCoins).c_str());
 		if (inventory && inventory->bagValuesPartial)
-			drawHudLine(IM_COL32(153, 245, 166, 255), "BAG VALUE : $%s known",
+			DrawCompactHudLine(IM_COL32(153, 245, 166, 255), "BAG VALUE : $%s known",
 				FormatCash(inventory->inventoryTotalValue).c_str());
 		else if (inventory && inventory->bagValuesValid)
-			drawHudLine(IM_COL32(153, 245, 166, 255),
+			DrawCompactHudLine(IM_COL32(153, 245, 166, 255),
 				"BAG VALUE : %s$%s (Cash $%s / Items %s$%s)",
 				inventory->bagValuesEstimated ? "~" : "", FormatCash(inventory->inventoryTotalValue).c_str(),
 				FormatCash(inventory->inventoryCashValue).c_str(),
 				inventory->bagValuesEstimated ? "~" : "", FormatCash(inventory->inventoryItemsValue).c_str());
 		else
-			drawHudLine(IM_COL32(191, 209, 235, 255), "BAG VALUE : Unavailable");
+			DrawCompactHudLine(IM_COL32(191, 209, 235, 255), "BAG VALUE : Unavailable");
 		if (inventory && (inventory->equipValue > 0 || inventory->vehicleTotalValue > 0))
-			drawHudLine(IM_COL32(191, 209, 235, 255),
+			DrawCompactHudLine(IM_COL32(191, 209, 235, 255),
 				"EQUIP : $%s  |  VEH : $%s", FormatCash(inventory->equipValue).c_str(),
 				FormatCash(inventory->vehicleTotalValue).c_str());
 	}
-	ImGui::End();
-	ImGui::PopStyleVar(3);
-	ImGui::PopStyleColor(2);
+	EndCompactHud();
+}
+
+void DrawLootyBayHud(const RobRunReader::Snapshot* snapshot)
+{
+	const auto& player = ConfigInstance.Player;
+	auto& overlay = ConfigInstance.Overlay;
+	if (!snapshot || !snapshot->lootyBayVisit ||
+		(!player.ShowLootyBayElapsed && !player.ShowLootyBayRemaining) ||
+		(overlay.BattleMode && !overlay.BattleModeKeepLootyBayTimer))
+		return;
+
+	auto& placement = overlay.LootyBayTimerWindow;
+	ImGui::SetNextWindowPos(placement.Saved ? ImVec2(placement.X, placement.Y) : ImVec2(20.f, 248.f),
+		ImGuiCond_Appearing);
+	if (BeginCompactHud("##LootyBayTimer", ImGuiWindowFlags_NoSavedSettings |
+		(Overlay::MenuOpen() ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoInputs))) {
+		const ImVec2 pos = ImGui::GetWindowPos();
+		placement.Saved = true;
+		placement.X = pos.x;
+		placement.Y = pos.y;
+
+		const auto time = snapshot->lootyBayVisit->At(GetTickCount64());
+		const char* estimate = time.estimated ? "~" : "";
+		constexpr ImU32 textColor = IM_COL32(191, 209, 235, 255);
+		DrawCompactHudLine(IM_COL32(255, 214, 76, 255), "LOOTY BAY");
+		if (player.ShowLootyBayElapsed)
+			DrawCompactHudLine(textColor, "%s %s%02u:%02u", time.remainingSeconds ? "Elapsed" : "Observed",
+				estimate, time.elapsedSeconds / 60, time.elapsedSeconds % 60);
+		if (player.ShowLootyBayRemaining) {
+			if (const auto seconds = time.remainingSeconds)
+				DrawCompactHudLine(textColor, "Remaining %s%02u:%02u", estimate, *seconds / 60, *seconds % 60);
+			else
+				DrawCompactHudLine(textColor, "Remaining --:--");
+		}
+	}
+	EndCompactHud();
 }
 
 static struct {

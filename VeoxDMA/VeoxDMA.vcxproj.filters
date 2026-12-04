@@ -241,6 +241,9 @@
     <ClInclude Include="SDK\RobRunReader.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="SDK\LootyBayTimer.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="SDK\Il2Cpp.h">
       <Filter>Header Files</Filter>
     </ClInclude>

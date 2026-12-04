@@ -892,12 +892,6 @@ inline constexpr std::uintptr_t BreachEntities             = 0x5A8;
 inline constexpr std::uintptr_t LocationDoors              = 0x690; // direct 0x210
 inline constexpr std::uintptr_t SafeDoorsRO                = 0x5C8;
 inline constexpr std::uintptr_t DefenseBlockPublicModels   = 0x6F8;
-inline constexpr std::uintptr_t HideObjects               = 0x588;
-}
-
-namespace HideObjectModel {
-inline constexpr std::uintptr_t EntityId    = 0x10; // int, -1 if empty
-inline constexpr std::uintptr_t Description = 0x18; // LocationHideObjectDescription
 }
 
 namespace DefenseBlockPublicModel {

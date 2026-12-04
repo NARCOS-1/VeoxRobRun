@@ -339,7 +339,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Off-Screen Distance", 1, 0 },
 	{ "Hide Teammates", 1, 0 }, { "Team Handling", 1, 0 }, { "Teammate Box", 1, 0 },
 	{ "Teammate Bones", 1, 0 }, { "Teammate Color", 1, 0 }, { "Mark Players as Team", 1, 0 },
-	{ "Hidden Player ESP", 1, 0 }, { "Box ESP", 1, 0 },
+	{ "Box ESP", 1, 0 },
 	{ "Distance", 1, 0 }, { "Snaplines", 1, 0 }, { "Snapline Origin", 1, 0 },
 	{ "Player Aim Lines", 1, 0 }, { "Aim Line Length", 1, 0 },
 	{ "Aim Lines: Criminals", 1, 0 }, { "Aim Lines: Police", 1, 0 }, { "Aim Lines: Civilians", 1, 0 },
@@ -348,6 +348,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Font Size (Player)", 1, 0, "Font Size" }, { "Looking At You", 1, 0 }, { "Looking Alert", 1, 0 },
 	{ "Spectator Alert", 1, 0 }, { "Show Role", 1, 0 }, { "Color-code by role", 1, 0 },
 	{ "Money & Value HUD", 1, 0 },
+	{ "Show Looty Bay Elapsed", 1, 0 }, { "Show Looty Bay Remaining", 1, 0 },
 	// Visuals -> Skeleton & VisCheck
 	{ "Draw Skeleton", 1, 1 }, { "Bone Thickness", 1, 1 }, { "Head Circle", 1, 1 },
 	{ "Per-bone skeleton visibility", 1, 1 },
@@ -366,7 +367,6 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Knocked Out Tag", 1, 2 },
 	{ "Surrendered Tag", 1, 2 },
 	{ "Handcuffed Tag", 1, 2 },
-	{ "Bag Value Tag", 1, 2 },
 	{ "In Vehicle Tag", 1, 2 },
 	{ "Crouching Tag", 1, 2 },
 	{ "Sprinting Tag", 1, 2 },
@@ -467,6 +467,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	{ "Keep World ESP Visible", kBattleTab, 0 }, { "Keep House Info Visible", kBattleTab, 0 },
 	{ "Keep Minimap Visible", kBattleTab, 0 }, { "Keep Full Map Visible", kBattleTab, 0 },
 	{ "Keep Money & Value HUD Visible", kBattleTab, 0 }, { "Keep Vehicles Visible", kBattleTab, 0 },
+	{ "Keep Looty Bay Timer Visible", kBattleTab, 0 },
 	{ "Keep Dropped Bags Visible", kBattleTab, 0 }, { "Keep Gold Key Doors Visible", kBattleTab, 0 },
 	{ "Keep Purple Key Doors Visible", kBattleTab, 0 },
 	{ "Kill History", kBattleTab, 1 }, { "You killed", kBattleTab, 1 }, { "Killed you", kBattleTab, 1 },
@@ -2344,7 +2345,6 @@ void DrawVisualsEsp()
 		BeginCard("Player ESP", IconKind::Visuals, kCardW, 0.f, false, nullptr, true);
 		ToggleRow("Enable Player ESP", &ConfigInstance.Player.EspEnabled);
 		SliderIntRow("Font Size##plr", &ConfigInstance.Player.FontSize, 1, 24, " px");
-		ToggleRow("Hidden Player ESP", &ConfigInstance.Player.HiddenPlayerEsp);
 		ColorToggleRow("Box ESP", &ConfigInstance.Player.BoxEsp, ConfigInstance.Player.BoxColour);
 		ColorToggleRow("Distance", &ConfigInstance.Player.Distance, ConfigInstance.Player.DistanceColour);
 		ColorToggleRow("Snaplines", &ConfigInstance.Player.Snaplines, ConfigInstance.Player.SnaplineColour);
@@ -2486,6 +2486,8 @@ void DrawVisualsEsp()
 		if (ConfigInstance.Player.ShowRole)
 			ToggleRow("Color-code by role", &ConfigInstance.Player.ExpRoleColors);
 		ToggleRow("Money & Value HUD", &ConfigInstance.Player.ExpMoneyHud);
+		ToggleRow("Show Looty Bay Elapsed", &ConfigInstance.Player.ShowLootyBayElapsed);
+		ToggleRow("Show Looty Bay Remaining", &ConfigInstance.Player.ShowLootyBayRemaining);
 		EndCard();
 	}
 	ImGui::EndGroup();
@@ -2594,7 +2596,6 @@ void DrawVisualsStates()
 		ToggleRow("Knocked Out Tag", &ConfigInstance.Player.ShowKnockedOutTag);
 		ToggleRow("Surrendered Tag", &ConfigInstance.Player.ShowSurrenderedTag);
 		ToggleRow("Handcuffed Tag", &ConfigInstance.Player.ShowHandcuffedTag);
-		ToggleRow("Bag Value Tag", &ConfigInstance.Player.ShowBagValueTag);
 		ToggleRow("In Vehicle Tag", &ConfigInstance.Player.ShowInVehicleTag);
 		ToggleRow("Crouching Tag", &ConfigInstance.Player.ShowCrouchingTag);
 		ToggleRow("Sprinting Tag", &ConfigInstance.Player.ShowSprintingTag);
@@ -3576,6 +3577,7 @@ void DrawBattleMode()
 	ToggleRow("Keep Minimap Visible", &overlay.BattleModeKeepMinimap);
 	ToggleRow("Keep Full Map Visible", &overlay.BattleModeKeepFullMap);
 	ToggleRow("Keep Money & Value HUD Visible", &overlay.BattleModeKeepMoneyHud);
+	ToggleRow("Keep Looty Bay Timer Visible", &overlay.BattleModeKeepLootyBayTimer);
 	if (overlay.BattleModeKeepWorldEsp)
 		Note("World ESP is visible. Turn it off here to choose individual markers.");
 	ImGui::BeginDisabled(overlay.BattleModeKeepWorldEsp);

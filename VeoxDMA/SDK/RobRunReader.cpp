@@ -1700,6 +1700,9 @@ static std::uintptr_t ResolveGameViaGom()
     if (!unityEntry) return 0;
 
     const std::uintptr_t game = ReadPtr(unityEntry + 0x28);
+    if (game <= 0x10000) return 0;
+    const std::uintptr_t gameKlass = ReadPtr(gaBase + rr::TypeInfo::Game);
+    if (gameKlass > 0x10000 && ReadPtr(game) == gameKlass) return game;
     return IsClass(game, "Game") ? game : 0;
 }
 

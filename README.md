@@ -21,7 +21,7 @@ VeoxDMA employs a decoupled, multi-worker threading pipeline designed to elimina
 ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
 │  g_workerThread  │  │g_worldWorkerThread│  │g_aimWorkerThread │
 │ (Player / Poses) │  │(World/Inventory) │  │(Targeting/Recoil)│
-│  Rate: 50–60 Hz  │  │   Rate: 2–5 Hz   │  │   Rate: 500 Hz   │
+│  Rate: 50–60 Hz  │  │   Rate: 2–5 Hz   │  │  Rate: 250–1k Hz │
 └────────┬─────────┘  └────────┬─────────┘  └────────┬─────────┘
          │                     │                     │
          └──────────┬──────────┘                     │
@@ -48,8 +48,8 @@ VeoxDMA employs a decoupled, multi-worker threading pipeline designed to elimina
    - Traverses complex IL2CPP dictionaries across `WorldEntitiesModel` (loot, containers, workbenches, vehicles, alarms) and local inventory slots asynchronously.
    - Decoupled from player tracking to prevent heavy dictionary scans from causing frame-time spikes.
 
-3. **High-Frequency Aim Worker (`g_aimWorkerThread`, 500 Hz)**:
-   - Dedicated 2 ms processing loop executing hardware camera synchronization, target tracking, and dynamic recoil/spread compensation.
+3. **High-Frequency Aim Worker (`g_aimWorkerThread`, 250–1k Hz)**:
+   - Dedicated 1 ms processing loop with 4 ms aim ticks executing hardware camera synchronization, target tracking, and dynamic recoil/spread compensation.
    - Instant interaction module for zero-delay container looting and item usage.
 
 4. **Overlay Render Thread (144+ FPS)**:

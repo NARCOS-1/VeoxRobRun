@@ -15,17 +15,18 @@ pointer, class identity, field offset and finite value before use.
 | Item | Value |
 | --- | --- |
 | Process | `ROB RUN.exe` |
-| Game build ID | Unknown (installed files observed 2026-12-02) |
+| Game build ID | Steam build `27148287` (installed files observed 2026-12-04) |
 | Code module | `GameAssembly.dll` |
-| GameAssembly PE TimeDateStamp | `0x6B107143` |
-| GameAssembly PE SizeOfImage | `0x09060000` |
-| GameAssembly SHA-256 | `66b144c2c0010d84bc2343a9f55e66e61db53eae8b986ebf4ce9360cc85ba401` |
+| GameAssembly PE TimeDateStamp | `0x6B12E2A6` |
+| GameAssembly PE SizeOfImage | `0x09064000` |
+| GameAssembly SHA-256 | `31b8ae3934afb20fdbc4d384633b746a7b7661c3c95eb72eb41b69321128ffcac` |
 | UnityPlayer PE TimeDateStamp | `0x6AF4D650` |
 | UnityPlayer PE SizeOfImage | `0x02470000` |
 
-The current PE fingerprints and IL2CPP metadata were checked from the installed
-files. The game was not running, so this build has not been live-verified.
-The UnityPlayer fingerprint is unchanged from the preceding 2026-12-02 snapshot.
+The PE fingerprint was read from the installed files. Dump7's TypeInfo pointers
+and declaration offsets were compared with the current source and Dump5.
+Runtime behavior has not been live-verified. The UnityPlayer fingerprint is
+unchanged from the preceding 2026-12-02 snapshot.
 
 Offsets below are specific to this build. Native pointers, module bases and
 object addresses must be resolved per session.
@@ -213,7 +214,7 @@ the canonical offset map.
 | `FakeSpreadModel +0x14` | air |
 | `FakeSpreadModel +0x18` | move |
 | `BattlePlayerCapacity` | `320` |
-| `TypeInfo.BlindedEffect` | `0x82790F0` |
+| `TypeInfo.BlindedEffect` | `0x827D038` |
 
 Other aliases from the new set: `PrimitiveData.ModelData = 0x10`,
 `InventoryItemDescription.EnumItemIndex = 0x18`,
@@ -925,7 +926,7 @@ Implementation: `Il2Cpp::VerifyFingerprint`, `VerifyAccessors`,
 ## Module-relative metadata slots
 
 ```text
-class_table_slot     = GameAssembly.dll + 0x86B7F50
+class_table_slot     = GameAssembly.dll + 0x86BAEE0
 metadata_header_slot = not re-verified (unused by the overlay)
 
 class = Q(Q(GameAssemblyBase + class_table_slot) + classIndex*8)
@@ -939,9 +940,9 @@ dereferences to a table of printable `Il2CppClass` pointers, the resolver scans
 48 63 C8 48 8B 05 ?? ?? ?? ?? 48 8B 04 C8 C3
 ```
 
-The signature occurs once in the installed 2026-12-02 binary and resolves to
-`0x86B7F50` (static scan; runtime table validation is still required). The scan
-is chunked (1 MiB), cached for the session, and only runs when the header slot
+The signature occurs once in the installed Steam build 27148287 and resolves
+to `0x86BAEE0` (static scan; runtime table validation is still required). The
+scan is chunked (1 MiB), cached for the session, and only runs when the candidate
 fails validation. `RobRunReader` then falls back to
 `FindClassByName("BattleModel")` / `FindClassByName("BattleEntitiesUpdater")`
 plus the class static field, so a shifted TypeInfo RVA no longer blocks
@@ -956,17 +957,41 @@ attach. That fallback is rate-limited to one attempt every three seconds.
 | Class | Index (decimal) |
 | --- | --- |
 | `Models.Models.BattleCharacter.BattleCharacterModel` | 4321 |
-| `Models.Models.TransformModel.CharacterTransformModel` | 3438 |
-| `Game.Battle.BattleEntitiesModel` | 5522 |
-| `Game.Battle.BattleEntitiesUpdater` | 5529 |
-| `Game.Battle.BattleModel` | 5532 |
-| `Game.Battle.Entities.Player.Camera.BattleCameraModel` | 7898 |
-| `Game.Battle.EntityModel.Player.PlayerEntityModel` | 8702 |
-| `Game.Battle.EntityModel.BattleCharacter.BattleCharacterEntityModel` | 9047 |
-| `Game.Game` | 29485 |
-| `Game.GameModel` | 29486 |
-| `Cinemachine.CinemachineBrain` | 29675 |
-| `Cinemachine.CinemachineCore` | 29772 |
+| `Models.Models.TransformModel.CharacterTransformModel` | 3437 |
+| `Game.Battle.BattleEntitiesModel` | 5520 |
+| `Game.Battle.BattleEntitiesUpdater` | 5527 |
+| `Game.Battle.BattleModel` | 5530 |
+| `Game.Battle.Entities.Player.Camera.BattleCameraModel` | 7894 |
+| `Game.Battle.EntityModel.Player.PlayerEntityModel` | 8698 |
+| `Game.Battle.EntityModel.BattleCharacter.BattleCharacterEntityModel` | 9043 |
+| `Game.Game` | 29416 |
+| `Game.GameModel` | 29417 |
+| `Cinemachine.CinemachineBrain` | 29602 |
+| `Cinemachine.CinemachineCore` | 29699 |
+
+The active `rr::ClassIndex` entries above follow Dump7's current TypeDef
+indices. The lookup validates each resolved pointer by class name.
+
+## TypeInfo pointer RVAs
+
+`GameAssembly.dll + RVA` points to the `Il2CppClass*` slot. Dump7 confirms
+these current entries used by the reader:
+
+| Type | RVA |
+| --- | --- |
+| `Game.Game` | `0x81D4608` |
+| `Game.Battle.BattleModel` | `0x8265610` |
+| `Game.Battle.BattleEntitiesUpdater` | `0x8261D30` |
+| `Cinemachine.CinemachineCore` | `0x81F00C8` |
+| `BattleCameraModel` | `0x8258130` |
+| `WorldEntitiesModel` | `0x8247188` |
+| `BattleCharacterModel` | `0x825BEF0` |
+| `GameModels` | `0x81D5768` |
+
+Dump7 did not change the house owner field layout from Dump5: `PlotData`
+owner ID is `+0x28`; `PlotSlotModel._commonPartData` is `+0x30`; and
+`SettlementPlotCommonPartData` stores owner ID at `+0x38`, nickname at
+`+0x40`, and clan fields at `+0x48` through `+0x58`.
 
 ---
 

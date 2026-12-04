@@ -113,7 +113,12 @@ float ReadCinemachineFov()
         g_cachedBrain.store(0, std::memory_order_release);
     }
 
-    const std::uintptr_t klass = Il2Cpp::GetClassByIndex(rr::ClassIndex::CinemachineCore);
+    const std::uintptr_t typeInfoClass = ReadPtr(
+        gaBase.load(std::memory_order_acquire) + rr::TypeInfo::CinemachineCore);
+    const std::uintptr_t klass = typeInfoClass > 0x10000 &&
+        Il2Cpp::ClassNameOfClass(typeInfoClass) == "CinemachineCore"
+        ? typeInfoClass
+        : Il2Cpp::GetClassByIndex(rr::ClassIndex::CinemachineCore);
     if (!klass) return 0.f;
 
     const std::uintptr_t statics = Il2Cpp::StaticFields(klass);

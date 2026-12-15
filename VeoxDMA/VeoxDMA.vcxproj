@@ -114,6 +114,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClCompile Include="Esp\PlayerEsp.cpp" />
     <ClCompile Include="Esp\EspDraw.cpp" />
     <ClCompile Include="Aim\AimController.cpp" />
+    <ClCompile Include="Aim\AutoFarm.cpp" />
     <ClCompile Include="Overlay\Backdrop.cpp" />
     <ClCompile Include="Overlay\Overlay.cpp" />
     <ClCompile Include="Overlay\OverlayNotify.cpp" />
@@ -272,6 +273,7 @@ if exist "$(SolutionDir)tools\abcurves_continuous.bin" copy /y "$(SolutionDir)to
     <ClInclude Include="Input\ABCurves\c\include\abc_online.h" />
     <ClInclude Include="Input\ABCurves\c\include\abc_w5_stream.h" />
     <ClInclude Include="Aim\AimController.h" />
+    <ClInclude Include="Aim\AutoFarm.h" />
     <ClInclude Include="ImGUI\imgui.h" />
     <ClInclude Include="ImGUI\imgui_internal.h" />
     <ClInclude Include="ImGUI\imconfig.h" />

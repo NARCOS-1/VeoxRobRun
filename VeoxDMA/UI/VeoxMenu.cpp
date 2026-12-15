@@ -32,6 +32,7 @@ static std::wstring PickConfigPath(bool save)
 #include "ABCurves/ABCurvesPlanner.h"
 #include "InputManager.h"
 #include "../Aim/AimController.h"
+#include "../Aim/AutoFarm.h"
 #include "../Overlay/Overlay.h"
 #include "../Esp/Radar.h"
 #include "../Esp/HouseExport.h"
@@ -455,6 +456,7 @@ constexpr SearchEntry kSearchIndex[] = {
 	// Misc -> Gameplay & Tools
 	{ "Camera Zoom", 4, 0 }, { "Camera Distance", 4, 0 }, { "FOV Changer", 4, 0 },
 	{ "Camera FOV", 4, 0 }, { "Instant Loot", 4, 0 }, { "Instant Safe & Door Unlock", 4, 0 },
+	{ "Auto Farm", 4, 0 },
 	{ "Mem Write Master Switch", 4, 0 }, { "Hide Default Crosshair", 4, 0 },
 	{ "Read Item Catalog", 4, 0 }, { "Dump Item Prices", 4, 0 }, { "Probe Money Models", 4, 0 },
 	// Misc -> Skins
@@ -3670,6 +3672,32 @@ void DrawMiscGameplay()
 			SliderFloatRow("Camera FOV", &ConfigInstance.Overlay.CameraFov, 30.0f, 140.0f, " deg");
 		ToggleRow("Instant Loot", &ConfigInstance.World.InstantLoot, true);
 		ToggleRow("Instant Safe & Door Unlock", &ConfigInstance.World.InstantUnlock, true);
+		ToggleRow("Auto Farm", &ConfigInstance.World.AutoFarm, true);
+		{
+			const auto farmStatus = AutoFarm::GetStatus();
+			if (farmStatus.running) {
+				switch (farmStatus.phase) {
+				case AutoFarm::Phase::MovingToTable:
+					Note("Moving to grow table %d / %d", farmStatus.tableIndex, farmStatus.tablesToVisit);
+					break;
+				case AutoFarm::Phase::HarvestingTable:
+					Note("Harvesting table %d / %d", farmStatus.tableIndex, farmStatus.tablesToVisit);
+					break;
+				case AutoFarm::Phase::MovingToStorage:
+					Note("Heading to storage...");
+					break;
+				case AutoFarm::Phase::TransferringStorage:
+					Note("Transferring plants to storage...");
+					break;
+				default:
+					if (!farmStatus.note.empty())
+						Note("%s", farmStatus.note.c_str());
+					break;
+				}
+			} else if (ConfigInstance.World.AutoFarm) {
+				Note("Waiting for ready plants or storage...");
+			}
+		}
 		ToggleRow("Hide Default Crosshair", &ConfigInstance.Aim.HideCrosshair, true);
 		EndCard();
 

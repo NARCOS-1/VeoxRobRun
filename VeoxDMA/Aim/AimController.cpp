@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "AimController.h"
+#include "AutoFarm.h"
 #include "MotionFit.h"
 #include "ConfigInstance.h"
 #include "RobRunReader.h"
@@ -1863,6 +1864,7 @@ void StartAimWorker()
                     TickInstantUnlock();
                     TickCustomCamera();
                     FovChanger::Tick();
+                    AutoFarm::Tick();
                 }
             } catch (...) {}
             bool waited = false;
@@ -1887,6 +1889,7 @@ void StopAimWorker()
     StopAimWorkerLocked();
     RestoreInstantLoot();
     FovChanger::Restore();
+    AutoFarm::Stop();
 }
 
 #ifdef _DEBUG

@@ -30,6 +30,7 @@ public:
 
 	bool InstantLoot = false;
 	bool InstantUnlock = false;
+	bool AutoFarm = false;
 	bool UnrevealedLootLabels = false;
 	bool GoldKeyDoors = false;
 	bool PurpleKeyDoors = false;

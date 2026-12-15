@@ -55,6 +55,7 @@ public:
 		Overlay.FovChanger = false;
 		World.InstantLoot = false;
 		World.InstantUnlock = false;
+		World.AutoFarm = false;
 		Skin.Enabled = false;
 	}
 

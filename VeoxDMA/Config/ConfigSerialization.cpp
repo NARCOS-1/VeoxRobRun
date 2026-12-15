@@ -581,6 +581,7 @@ json SerializeWorld(const WorldConfig& c)
 	s[LIT("FontSize")] = c.FontSize;
 	s[LIT("MinValueFilter")] = c.MinValueFilter;
 	s[LIT("InstantLoot")] = c.InstantLoot;
+	s[LIT("AutoFarm")] = c.AutoFarm;
 	s[LIT("UnrevealedLootLabels")] = c.UnrevealedLootLabels;
 	s[LIT("GoldKeyDoors")] = c.GoldKeyDoors;
 	s[LIT("PurpleKeyDoors")] = c.PurpleKeyDoors;
@@ -745,6 +746,7 @@ void DeserializeWorld(WorldConfig& c, const json& j)
 	c.FontSize = s.value(LIT("FontSize"), c.FontSize);
 	c.MinValueFilter = s.value(LIT("MinValueFilter"), c.MinValueFilter);
 	c.InstantLoot = s.value(LIT("InstantLoot"), c.InstantLoot);
+	c.AutoFarm = s.value(LIT("AutoFarm"), c.AutoFarm);
 	c.UnrevealedLootLabels = s.value(LIT("UnrevealedLootLabels"), false);
 	c.InstantUnlock = s.value(LIT("InstantUnlock"), c.InstantUnlock);
 
